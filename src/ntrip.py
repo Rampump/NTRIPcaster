@@ -4,23 +4,23 @@ ntrip.py - NTRIP Caster主程序模块
 功能：监听NTRIP请求端口，接收上传和下载请求，验证用户和挂载点的有效性
 """
 
-import sys
-import re
+import errno
 import time
 import socket
-import logging
 import threading
-import base64
-from datetime import datetime, timezone
 from threading import Thread
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from queue import Queue, Full, Empty
 from collections import defaultdict
 
 from . import forwarder
 from . import config
 from . import logger
-from .logger import log_debug, log_info, log_warning, log_error, log_critical, log_system_event
+from . import ntrip_auth
+from . import ntrip_protocol
+from . import ntrip_registrar
+from . import ntrip_response
+from .logger import log_debug, log_info, log_warning, log_error, log_system_event
 from . import connection
 
 
@@ -34,6 +34,54 @@ BUFFER_SIZE = config.BUFFER_SIZE
 # 全局停止事件：worker 线程里的长驻循环（下载保活、上传接收）都监听它，
 # 关闭时置位即可让线程尽快退出，避免 thread_pool.shutdown(wait=True) 永久阻塞。
 SHUTDOWN_EVENT = threading.Event()
+
+
+def resolve_download_auth(mount, auth_header, client_ip=""):
+    """下载侧认证模式判定（thread / epoll 两种模式共用同一份逻辑）。
+
+    返回 (need_verify: bool, username: str|None, reason: str)
+
+    * full        → 必须校验用户名密码（旧行为，默认）
+    * upload_only → 跳过用户密码校验，用占位用户名记账；
+                    **挂载点校验、外部可用性、限流、记账、踢人全部保留**。
+                    源站上传不受本函数影响，永远强制校验（安全底线）。
+
+    注意：判定只看配置，不看 auth_header —— upload_only 下即使客户端带了
+    错误的 Authorization 也放行（这是"关闭下载验证"的本意），只在日志里
+    记 debug，不产生认证日志（省 CPU）。
+    """
+    if getattr(config, 'AUTH_MODE', 'full') != 'upload_only':
+        return True, None, 'full'
+    return False, getattr(config, 'ANONYMOUS_DOWNLOAD_USERNAME', 'anonymous'), 'upload_only'
+
+
+def download_reserve_policy():
+    """下载侧限流策略：返回 (user_limit, ip_limit, reason)。
+
+    upload_only 下所有匿名连接共用一个占位用户名，按用户限流会立刻误杀，
+    因此 user_limit 强制为 0（不限），改由 MAX_CONNECTIONS_PER_IP 提供
+    IP 维度的保护（默认 0 = 不限，与压测口径一致）。
+    """
+    if getattr(config, 'AUTH_MODE', 'full') != 'upload_only':
+        return getattr(config, 'MAX_CONNECTIONS_PER_USER', 3), 0, 'full'
+    return 0, getattr(config, 'MAX_CONNECTIONS_PER_IP', 0) or 0, 'upload_only'
+
+
+def _write_socket(sock, data):
+    """把已构造好的响应字节写出去。
+
+    模块级函数而非方法：测试里常用 SimpleNamespace 冒充 handler，
+    只提供 `client_socket` 就够了，不必再补一个方法桩。
+    """
+    if not data:
+        return
+    try:
+        sock.sendall(data)
+    except Exception as e:
+        if SHUTDOWN_EVENT.is_set():
+            logger.log_debug(f"关闭过程中发送响应中断: {e}", 'ntrip')
+        else:
+            logger.log_error(f"发送响应失败: {e}", exc_info=True)
 
 
 class AntiSpamLogger:
@@ -81,7 +129,8 @@ class NTRIPHandler:
     
     # 挂载点名白名单：与 Web 端创建挂载点时的校验保持一致。
     # 挂载点名直接来自请求路径，若不校验会原样进入在线列表并渲染到管理页面。
-    MOUNT_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,50}$')
+    # 正则的唯一实现在 ntrip_registrar（reactor 的注册器也用它），这里只引用。
+    MOUNT_NAME_RE = ntrip_registrar.MOUNT_NAME_RE
     
     def __init__(self, client_socket, client_address, db_manager):
         self.client_socket = client_socket
@@ -93,12 +142,33 @@ class NTRIPHandler:
         self.mount = ""
         self.username = ""
         self.ntrip1_password = ""  
-        self.current_method = "GET"  
         
         self.client_socket.settimeout(config.SOCKET_TIMEOUT)
-        
+
+        self._configure_socket()
         self._configure_keepalive()
-    
+
+    def _configure_socket(self):
+        """延迟与内核内存两个方向的 socket 选项（与 epoll 模式同口径）。
+
+        `TCP_NODELAY`：RTK 是低频小包，Nagle 会攒到 MSS/ACK 才发，白加 40ms 级延迟。
+        `SO_RCVBUF/SO_SNDBUF`：默认 tcp_rmem 中间值 128KB，12,000 连接就是 1.7GB
+        内核态不可回收内存（进程 RSS 里看不到）。这里与 reactor 用同一组配置项，
+        两种模式的资源画像才可比。
+        """
+        try:
+            self.client_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        for opt, value in ((socket.SO_RCVBUF, getattr(config, 'IO_SOCKET_RCVBUF', 0)),
+                           (socket.SO_SNDBUF, getattr(config, 'IO_SOCKET_SNDBUF', 0))):
+            if not value or value <= 0:
+                continue
+            try:
+                self.client_socket.setsockopt(socket.SOL_SOCKET, opt, int(value))
+            except OSError as e:
+                logger.log_debug(f"设置 socket 缓冲失败({opt}={value}): {e}", 'ntrip')
+
     def _configure_keepalive(self):
         """配置TCP Keep-Alive（跨平台统一实现）"""
         try:
@@ -167,7 +237,6 @@ class NTRIPHandler:
             try:
                 method, path, protocol = self._parse_request_line(request_line)
                
-                self.current_method = method.upper()
             except ValueError as e:
                 log_debug(f"请求行解析失败 {self.client_address}: {e}")
                 self.send_error_response(400, f"Bad Request: {str(e)}")
@@ -235,555 +304,62 @@ class NTRIPHandler:
             self._cleanup()
     
     def _parse_request_line(self, request_line):
-        """解析请求行，支持多种NTRIP协议版本的SOURCE格式"""
-        parts = request_line.split()
-        
-        if not parts:
-            raise ValueError("Empty request line")
-        
-        method = parts[0].upper()
-        
-        if method == 'SOURCE':
-            if len(parts) >= 2:
-                if len(parts) == 2:
-                    # NTRIP 0.8格式: "SOURCE <url>" 或 "SOURCE <path>"
-                    url_or_path = parts[1]
-                    if url_or_path.startswith('/') and not url_or_path.startswith(('http://', 'https://', 'rtsp://')):
-                        # SOURCE /mountpoint 无密码格式，需要后续401认证
-                        return 'SOURCE', url_or_path, 'NTRIP/1.0'
-                    else:
-                        return self._parse_source_url_format(url_or_path)
-                elif len(parts) >= 3:
-                    password = parts[1]
-                    mountpoint_or_url = parts[2]
-                    
-                    # 检查是否为URL格式
-                    if mountpoint_or_url.startswith(('http://', 'https://', 'rtsp://')):
-                        # NTRIP 0.8 URL格式: "SOURCE <password> <url>"
-                        return self._parse_source_url_format(mountpoint_or_url, password)
-                    else:
-                        # NTRIP 0.9/1.0格式: "SOURCE <password> /<mountpoint>" 或 "SOURCE <password> <mountpoint>"
-                        # 统一处理挂载点格式，确保以/开头
-                        if not mountpoint_or_url.startswith('/'):
-                            mountpoint = '/' + mountpoint_or_url
-                        else:
-                            mountpoint = mountpoint_or_url
-                        
-                        self.ntrip1_password = password
-                        return 'SOURCE', mountpoint, 'NTRIP/1.0'
-            else:
-                raise ValueError(f"Invalid SOURCE request format: {request_line}")
-        
-        # NTRIP 1.0 ADMIN格式: "ADMIN <password> <path>"
-        elif method == 'ADMIN' and len(parts) >= 3:
-            password = parts[1]
-            path = parts[2]
-            if not path.startswith('/'):
-                path = '/' + path
-            self.ntrip1_password = password
-            return 'ADMIN', path, 'NTRIP/1.0'
-        
-        # 标准HTTP格式: "METHOD PATH PROTOCOL"
-        elif len(parts) == 3:
-            method, path, protocol = parts
-            
-            # 对于RTSP协议，保持原始URL格式
-            if protocol.startswith('RTSP/'):
-                # RTSP URL应该保持完整格式，不需要添加前缀
-                return method, path, protocol
-            else:
-                # 对于HTTP协议，确保路径以/开头
-                if not path.startswith('/'):
-                    path = '/' + path
-                return method, path, protocol
-        
-        else:
-            raise ValueError(f"Invalid request line format: {request_line}")
-    
-    def _parse_source_url_format(self, url, password=None):
-        """解析SOURCE请求中的URL格式"""
-        from urllib.parse import urlparse
-        
-        if url.startswith(('http://', 'https://')):
-            parsed = urlparse(url)
-            
-            mountpoint = parsed.path
-            if not mountpoint or mountpoint == '/':
-                raise ValueError(f"Invalid mountpoint in URL: {url}")
+        """解析请求行（薄包装）。
 
-            if not mountpoint.startswith('/'):
-                mountpoint = '/' + mountpoint
-
-            if parsed.username and parsed.password:
-
-                self.ntrip1_password = parsed.password
-            elif password:
-                self.ntrip1_password = password
-            
-            if parsed.hostname:
-                self.parsed_host = parsed.hostname
-            if parsed.port:
-                self.parsed_port = parsed.port
-            
-            return 'SOURCE', mountpoint, 'NTRIP/0.8'
-        
-        elif url.startswith('rtsp://'):
-            
-            parsed = urlparse(url)
-            
-            
-            mountpoint = parsed.path
-            if not mountpoint or mountpoint == '/':
-                raise ValueError(f"Invalid mountpoint in RTSP URL: {url}")
-            
-            
-            if not mountpoint.startswith('/'):
-                mountpoint = '/' + mountpoint
-            
-            
-            if parsed.username and parsed.password:
-                self.ntrip1_password = parsed.password
-            elif password:
-                self.ntrip1_password = password
-            
-            if parsed.hostname:
-                self.parsed_host = parsed.hostname
-            if parsed.port:
-                self.parsed_port = parsed.port
-            
-            return 'SOURCE', mountpoint, 'NTRIP/0.8'
-        
-        elif url.startswith('/'):
-            
-            if password:
-                self.ntrip1_password = password
-            return 'SOURCE', url, 'NTRIP/0.8'
-        
-        else:
-            
-            mountpoint = '/' + url if not url.startswith('/') else url
-            if password:
-                self.ntrip1_password = password
-            return 'SOURCE', mountpoint, 'NTRIP/0.8'
-    
-    def _parse_headers(self, header_lines):
-        """解析请求头"""
-        headers = {}
-        for line in header_lines:
-            if ':' in line:
-                key, value = line.split(':', 1)
-                headers[key.strip().lower()] = value.strip()
-        return headers
-    
-    def _determine_ntrip_version(self, headers, request_line):
-        """确定NTRIP协议类型判断"""
-        
-        # 从请求行解析 path：下方按路径判断 2.0 的分支引用了 path，
-        # 原实现未定义该变量，只因前面的 user-agent 判断短路才没抛 NameError。
-        _parts = request_line.split()
-        path = _parts[1] if len(_parts) >= 2 else '/'
-        
-        if request_line.startswith(('SOURCE ', 'ADMIN ')):
-            
-            parts = request_line.split()
-            if len(parts) >= 2:
-               
-                second_param = parts[1] if len(parts) == 2 else parts[2] if len(parts) >= 3 else ""
-                if (second_param.startswith(('http://', 'https://', 'rtsp://')) or 
-                    (len(parts) == 2 and (second_param.startswith('/') or not second_param.startswith('http')))):
-                    self.ntrip_version = "0.8"
-                    self.protocol_type = "ntrip0_8"
-                    
-                    message_key = f"ntrip_08_request_{self.client_address[0]}"
-                    if anti_spam_logger.should_log(message_key):
-                        suppressed = anti_spam_logger.get_suppressed_count(message_key)
-                        if suppressed > 0:
-                            logger.log_debug(f"检测到NTRIP 0.8请求: {request_line.split()[0]} - {self.client_address} (已抑制{suppressed}条相似消息)", 'ntrip')
-                        else:
-                            logger.log_debug(f"检测到NTRIP 0.8请求: {request_line.split()[0]} - {self.client_address}", 'ntrip')
-                    return
-            
-            
-            self.ntrip_version = "1.0"
-            self.protocol_type = "ntrip1_0"
-            
-            message_key = f"ntrip_10_request_{self.client_address[0]}"
-            if anti_spam_logger.should_log(message_key):
-                suppressed = anti_spam_logger.get_suppressed_count(message_key)
-                if suppressed > 0:
-                    logger.log_debug(f"检测到NTRIP 1.0请求: {request_line.split()[0]} - {self.client_address} (已抑制{suppressed}条相似消息)", 'ntrip')
-                else:
-                    logger.log_debug(f"检测到NTRIP 1.0请求: {request_line.split()[0]} - {self.client_address}", 'ntrip')
-            return
-        
-        
-        if 'HTTP/' in request_line:
-            protocol_type = "http"
-        elif 'RTSP/' in request_line:
-            protocol_type = "rtsp"
-            self.ntrip_version = "1.0"
-            self.protocol_type = "rtsp"
-            logger.log_debug(f"检测到RTSP协议: {self.client_address}", 'ntrip')
-            return
-        else:
-            protocol_type = "unknown"
-        
-        
-        if request_line.startswith(('POST ', 'GET ')) and 'HTTP/' in request_line:
-            user_agent = headers.get('user-agent', '').lower()
-            
-           
-            if any(ntrip_ua in user_agent for ntrip_ua in ['ntrip', 'rtk', 'gnss', 'gps']):
-               
-                if '2.0' in user_agent or 'HTTP/1.1' in request_line:
-                    self.ntrip_version = "2.0"
-                    self.protocol_type = "ntrip2_0"
-                    logger.log_debug(f"检测到NTRIP 2.0 HTTP格式: {self.client_address}", 'ntrip')
-                else:
-                    self.ntrip_version = "1.0"
-                    self.protocol_type = "ntrip1_0_http"
-                    log_debug(f"检测到NTRIP 1.0 HTTP格式: {self.client_address}")
-                return
-            
-            # 检查是否有Authorization头部（可能是NTRIP客户端）
-            if 'authorization' in headers:
-                
-                if 'HTTP/1.1' in request_line:
-                    self.ntrip_version = "2.0"
-                    self.protocol_type = "ntrip2_0"
-                    log_debug(f"检测到NTRIP 2.0 HTTP认证格式: {self.client_address}")
-                else:
-                    self.ntrip_version = "1.0"
-                    self.protocol_type = "ntrip1_0_http"
-                    log_debug(f"检测到NTRIP 1.0 HTTP认证格式: {self.client_address}")
-                return
-            
-            if protocol_type == "http" and "ntrip" in user_agent and path not in ["/", ""]:
-                self.ntrip_version = "2.0"
-                self.protocol_type = "ntrip2_0"
-                log_debug(f"基于路径检测NTRIP 2.0: {self.client_address}")
-                return
-        
-        # 检查Ntrip-Version头部字段（NTRIP 2.0特有）
-        ntrip_version = headers.get('ntrip-version', '')
-        if 'NTRIP/2.0' in ntrip_version:
-            self.ntrip_version = "2.0"
-            self.protocol_type = "ntrip2_0"
-            log_debug(f"检测到NTRIP 2.0协议: {self.client_address}")
-        elif protocol_type == "http":
-            # HTTP请求但没有Ntrip-Version头，判断是否需要协议降级
-            if self._should_downgrade_protocol(headers):
-                self.ntrip_version = "1.0"
-                self.protocol_type = "ntrip1_0"
-                log_debug(f"协议降级到NTRIP 1.0: {self.client_address}")
-            else:
-                
-                user_agent = headers.get('user-agent', '').lower()
-                if any(keyword in user_agent for keyword in ['ntrip', 'rtk', 'gnss']):
-                    self.ntrip_version = "2.0"
-                    self.protocol_type = "ntrip2_0"
-                    log_debug(f"基于User-Agent检测NTRIP 2.0: {self.client_address}")
-                else:
-                    self.ntrip_version = "2.0"
-                    self.protocol_type = "http"
-                    log_debug(f"使用HTTP协议: {self.client_address}")
-        else:
-            # 其他情况默认为NTRIP 1.0
-            self.ntrip_version = "1.0"
-            self.protocol_type = "ntrip1_0"
-            log_debug(f"默认使用NTRIP 1.0: {self.client_address}")
-    
-    def _should_downgrade_protocol(self, headers):
-        """判断是否应该降级协议到NTRIP 1.0"""
-        
-        user_agent = headers.get('user-agent', '').lower()
-        old_clients = ['ntrip', 'rtk', 'gnss', 'leica', 'trimble']
-        
-        for client in old_clients:
-            if client in user_agent and '2.0' not in user_agent:
-                return True
-        
-        required_headers = ['connection', 'host']
-        missing_headers = [h for h in required_headers if h not in headers]
-        
-        return len(missing_headers) > 0
-    
-    def _is_valid_request(self, method, path, headers):
-        """验证请求的有效性，"""
-        
-        if not method:
-            return False, "Missing request method"
-        if not path:
-            return False, "Invalid path format"
-        
-        if hasattr(self, 'protocol_type') and self.protocol_type == 'rtsp':
-           
-            if not (path.startswith('/') or path.startswith('rtsp://')):
-                return False, "Invalid RTSP path format"
-        else:
-            
-            if not path.startswith('/'):
-                return False, "Invalid path format"
-        
-
-        if self.protocol_type in ['http', 'ntrip2_0']:
-            if 'host' not in headers:
-                return False, "Missing Host header"
-        
-        supported_methods = ['GET', 'POST', 'SOURCE', 'ADMIN', 'OPTIONS']
-        
-        if hasattr(self, 'protocol_type') and self.protocol_type == 'rtsp':
-            rtsp_methods = ['DESCRIBE', 'SETUP', 'PLAY', 'PAUSE', 'TEARDOWN', 'RECORD']
-            supported_methods.extend(rtsp_methods)
-        
-        if method.upper() not in supported_methods:
-            return False, f"Unsupported method: {method}"
-        
-        return True, "Valid request"
-    
-    def _is_empty_request(self, method, path, headers):
-        """检查是否为空请求"""
-        return not method and not path and not headers
-    
-    def _sanitize_request_for_logging(self, request_data):
-        """过滤请求数据中的敏感信息"""
-        try:
-            
-            lines = request_data.replace('\r\n', '\n').replace('\r', '\n').split('\n')
-            sanitized_lines = []
-
-            if lines:
-                first_line = lines[0].strip()
-                # 检查是否是NTRIP 1.0格式（SOURCE password mount 或 GET mount password）
-                if (first_line.startswith('SOURCE ') and len(first_line.split()) >= 3) or \
-                   (first_line.startswith('GET ') and len(first_line.split()) >= 3):
-                    parts = first_line.split()
-                    if len(parts) >= 3:
-                        method = parts[0]
-                        if method == 'SOURCE':
-                            
-                            mount = parts[2]
-                            
-                            if len(parts) > 3:
-                                additional_info = ' '.join(parts[3:])
-                                sanitized_lines.append(f'{method} [PASSWORD_REDACTED] {mount} {additional_info}')
-                            else:
-                                sanitized_lines.append(f'{method} [PASSWORD_REDACTED] {mount}')
-                        elif method == 'GET':
-                            
-                            mount = parts[1]   
-                            sanitized_lines.append(f'{method} {mount} [PASSWORD_REDACTED]')
-                    else:
-                        sanitized_lines.append(first_line)
-                else:
-                    
-                    sanitized_lines.append(first_line)
-            
-            for line in lines[1:]:
-                line_lower = line.lower()
-                
-                if 'authorization:' in line_lower:
-                    
-                    if 'basic' in line_lower:
-                        sanitized_lines.append('Authorization: Basic [REDACTED]')
-                    elif 'digest' in line_lower:
-                        sanitized_lines.append('Authorization: Digest [REDACTED]')
-                    else:
-                        sanitized_lines.append('Authorization: [REDACTED]')
-                else:
-                    sanitized_lines.append(line)
-            
-            return '\n'.join(sanitized_lines).replace('\r', '').strip()
-        except Exception:
-            
-            return '[REQUEST DATA - SANITIZATION FAILED]'
-    
-    def verify_user(self, mount, auth_header, request_type="upload"):
-        """验证NTRIP请求的用户和挂载点是否合法
+        deprecated: 解析逻辑已迁到 `src/ntrip_protocol.parse_request_line`，
+        这里只负责把协议层解析出的密码/源站地址回填到实例属性，保持调用点
+        与旧行为完全一致。新代码请直接用 `ntrip_protocol`。
         """
-        try:
-            # 统一处理挂载点名称，确保去除前导/
-            mount_name = mount.lstrip('/')
-            self.mount = mount_name
+        rl = ntrip_protocol.parse_request_line(request_line)
+        if rl.password:
+            self.ntrip1_password = rl.password
+        return rl.as_tuple()
 
-            # Digest 已彻底移除（只保留 Basic）：
-            # 库里存的是 PBKDF2 哈希，算不出客户端期望的 HA1，校验必然失败；
-            # 且旧实现不校验 nonce 时效，修好校验反而会引入重放面。
-            # 这里显式拒绝并给出可操作的提示，避免落到下面的"缺密码"分支里误导排查。
-            if auth_header and auth_header[:7].lower() == 'digest ':
-                message_key = f"digest_rejected_{self.client_address[0]}"
-                if anti_spam_logger.should_log(message_key):
-                    logger.log_warning(
-                        f"客户端使用 Digest 认证，服务端仅支持 Basic: {self.client_address}"
-                    )
-                return False, "Digest authentication is not supported, use Basic"
+    def _parse_headers(self, header_lines):
+        """解析请求头（薄包装）。deprecated: 见 `ntrip_protocol.parse_headers`。"""
+        return ntrip_protocol.parse_headers(header_lines)
 
-            if self.protocol_type == "ntrip1_0":
-                
-                if auth_header.startswith('Basic '):
-                    return self._verify_basic_auth(mount, auth_header, request_type)
-                elif hasattr(self, 'ntrip1_password') and self.ntrip1_password:
-                   
-                    mount_password = self.ntrip1_password
-                    
+    def _determine_ntrip_version(self, headers, request_line):
+        """判定协议版本（薄包装）。
 
-                    is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username=None, password=None, mount_password=mount_password)
-                    
-                    if not is_valid:
-                        return False, error_msg
-                    
-                    self.username = f"source_{mount_name}"
-                    
-                    return True, "Authentication successful"
-                else:
-                    
-                    return False, "Authentication required"
-            
-            elif self.protocol_type == "ntrip1_0_http":
-                 if auth_header.startswith('Basic '):
-                     return self._verify_basic_auth(mount, auth_header, request_type)
-                 else:
-                     
-                     if hasattr(self, 'ntrip1_password') and self.ntrip1_password:
-                         password = self.ntrip1_password
-                         
-                         is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username=None, password=None, mount_password=password, protocol_version="1.0")
-                         if not is_valid:
-                             return False, error_msg
-                         
-                         self.username = f"http_{mount_name}"
-                         
-                         return True, "Authentication successful"
-                     return False, "Missing authorization"
-            
-            # NTRIP 0.8 URL格式认证（必须有密码）
-            elif self.protocol_type == "ntrip0_8":
-                 
-                 if hasattr(self, 'ntrip1_password') and self.ntrip1_password:
-                     password = self.ntrip1_password
-                     
-                     # 对于NTRIP 0.8格式，只验证挂载点和挂载点密码，不验证用户
-                     is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username=None, password=None, mount_password=password, protocol_version="1.0")
-                     
-                     if not is_valid:
-                         return False, error_msg
-                     
-                     self.username = f"ntrip08_{mount_name}"
-                     
-                     return True, "Authentication successful"
-                 else:
-                     
-                     return False, "Authentication required"
-            
-            elif self.protocol_type == "ntrip2_0":
-                 if auth_header.startswith('Basic '):
-                     return self._verify_basic_auth(mount, auth_header, request_type)
-                 elif not auth_header and hasattr(self, 'ntrip1_password') and self.ntrip1_password:
-                   
-                     password = self.ntrip1_password
-                     
-                     
-                     is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username=None, password=None, mount_password=password, protocol_version="1.0")
-                     if not is_valid:
-                         return False, error_msg
-                     
-                     self.username = f"ntrip20_{mount_name}"
-                     
-                     return True, "Authentication successful"
-                 else:
-                     return False, "Invalid authorization format"
-            
-            elif self.protocol_type == "rtsp":
-                 if auth_header.startswith('Basic '):
-                     return self._verify_basic_auth(mount, auth_header, request_type)
-                 elif not auth_header and hasattr(self, 'ntrip1_password') and self.ntrip1_password:
+        deprecated: 判定逻辑见 `ntrip_protocol.determine_ntrip_version`。
+        这里负责把结果写回实例属性，并按原样输出 debug 日志。
+        """
+        res = ntrip_protocol.determine_ntrip_version(headers, request_line)
+        self.ntrip_version = res.ntrip_version
+        self.protocol_type = res.protocol_type
+        if res.debug_note:
+            log_debug(f"{res.debug_note}: {self.client_address}")
 
-                     password = self.ntrip1_password
-                     
-                     is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username=None, password=None, mount_password=password, protocol_version="1.0")
-                     if not is_valid:
-                         return False, error_msg
-                     
-                     self.username = f"rtsp_{mount_name}"
-                     
-                     return True, "Authentication successful"
-                 else:
-                     return False, "Invalid authorization format"
-            
-            else:
-                 if not auth_header:
-                     return False, "Missing authorization"
+    def _is_valid_request(self, method, path, headers):
+        """deprecated: 见 `ntrip_protocol.is_valid_request`。"""
+        return ntrip_protocol.is_valid_request(method, path, headers,
+                                              getattr(self, 'protocol_type', ''))
 
-                 if not auth_header.startswith('Basic '):
-                     return False, "Invalid authorization format"
-                 
-                 encoded_credentials = auth_header[6:]
-                 decoded_credentials = base64.b64decode(encoded_credentials).decode('utf-8')
-                 
-                 if ':' not in decoded_credentials:
-                     return False, "Invalid credentials format"
-                 
-                 username, password = decoded_credentials.split(':', 1)
-                 self.username = username
-                 
-                 # 验证挂载点和用户（默认使用1.0协议）
-                 is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username, password, mount_password=password, protocol_version="1.0")
-                 
-                 if not is_valid:
-                     return False, error_msg
-                 
-                 # 检查用户连接数限制放在 handle_http_get_download 里做（try_reserve_slot），
-                 # 这里只做鉴权。原来在这里"读计数"，与随后的 add_user_connection
-                 # 不在同一把锁里，并发重连可以同时通过检查，多挤进一条。
-                 return True, "Authentication successful"
-        
-        except Exception as e:
-            logger.log_error(f"用户验证异常: {e}", exc_info=True)
-            return False, "Authentication error"
-    
-    def _verify_basic_auth(self, mount, auth_header, request_type="upload"):
-        """验证Basic认证"""
-        try:
-            # 统一处理挂载点名称
-            mount_name = mount.lstrip('/')
-            
-            encoded_credentials = auth_header[6:]
-            
+    def _is_empty_request(self, method, path, headers):
+        """deprecated: 见 `ntrip_protocol.is_empty_request`。"""
+        return ntrip_protocol.is_empty_request(method, path, headers)
 
-            try:
-                decoded_credentials = base64.b64decode(encoded_credentials).decode('utf-8')
-            except (ValueError, UnicodeDecodeError) as e:
-                logger.log_debug(f"Basic认证解码失败 {self.client_address}: {e}", 'ntrip')
-                return False, "Invalid credentials format"
-            
-            if ':' not in decoded_credentials:
-                return False, "Invalid credentials format"
-            
-            username, password = decoded_credentials.split(':', 1)
-            self.username = username
+    def _sanitize_request_for_logging(self, request_data):
+        """deprecated: 见 `ntrip_protocol.sanitize_request_for_logging`。"""
+        return ntrip_protocol.sanitize_request_for_logging(request_data)
 
-            if request_type == "download":
-                
-                is_valid, error_msg = self.db_manager.verify_download_user(mount_name, username, password)
-            else:
-                
-                if self.protocol_type == "ntrip2_0":
-                    
-                    is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username, password, mount_password=None, protocol_version="2.0")
-                else:
-                    
-                    is_valid, error_msg = self.db_manager.verify_mount_and_user(mount_name, username, password, mount_password=password, protocol_version="1.0")
-            
-            if not is_valid:
-                return False, error_msg
+    def verify_user(self, mount, auth_header, request_type="upload"):
+        """验证用户与挂载点（薄包装）。
 
-            # 限流判定统一走 handle_http_get_download 里的 try_reserve_slot
-            # （检查 + 占位原子完成），本函数只负责鉴权。
-            return True, "Authentication successful"
-        except Exception as e:
-            logger.log_error(f"Basic认证异常: {e}", exc_info=True)
-            return False, "Authentication error"
-    
+        实现已迁到 `src/ntrip_auth.py`，两套 IO 模型共用同一份判定逻辑；
+        这里只负责把解析出的 `username` / `mount` 回填到实例，保持调用点不变。
+        """
+        result = ntrip_auth.verify_user(
+            self.db_manager, self.protocol_type, mount, auth_header,
+            request_type=request_type,
+            ntrip1_password=getattr(self, 'ntrip1_password', ''),
+            client_address=self.client_address)
+        self.mount = (mount or '').lstrip('/')
+        if result.username:
+            self.username = result.username
+        return result.ok, result.message
+
     def handle_options(self, headers):
         """处理OPTIONS请求（CORS预检等）"""
         try:
@@ -973,225 +549,90 @@ a=control:*
         return sdp
     
     def handle_upload(self, path, headers):
-        """处理上传请求"""
+        """源站上传（thread 模式）：业务判定全部交给 SourceRegistrar。
+
+        这里只剩下三件事：调注册器、发它算好的响应字节、进入读循环。
+        判定顺序、回滚、日志与 epoll 模式完全一致（同一份代码）。
+        """
         try:
-            # 使用防刷屏机制记录HANDLE_UPLOAD日志
-            message_key = f"handle_upload_{self.client_address[0]}_{path}"
-            if anti_spam_logger.should_log(message_key):
-                suppressed = anti_spam_logger.get_suppressed_count(message_key)
-                if suppressed > 0:
-                    logger.log_info(f"HANDLE_UPLOAD 被调用 {self.client_address}: path={path} (已抑制{suppressed}条相似消息)")
-                else:
-                    logger.log_info(f"HANDLE_UPLOAD 被调用 {self.client_address}: path={path}")
-            logger.log_debug(f"handle_upload开始处理 {self.client_address}: path={path}")
-            
-            # 打印当前连接状态
-            # print(f"\n>>> 新的上传请求 - IP: {self.client_address[0]}, 挂载点: {path.lstrip('/')}, 时间: {datetime.now().strftime('%H:%M:%S.%f')[:-3]}")
-            # print(f">>> 请求详情 - 方法: POST, 路径: {path}, 用户代理: {headers.get('User-Agent', 'Unknown')}")
-            
-            connection.get_connection_manager().cleanup_zombie_connections()
-            connection.get_connection_manager().force_refresh_connections()
-            
-            # 提取挂载点名称
-            mount = path.lstrip('/')
-            if not mount:
-                self.send_error_response(400, "Missing mount point")
-                return
-            
-            if not self.MOUNT_NAME_RE.match(mount):
-                logger.log_warning(f"拒绝非法挂载点名称 {self.client_address}: {mount[:50]!r}")
-                self.send_error_response(400, "Invalid mount point name")
-                return
-            
-            self.mount = mount
-             
-            if connection.get_connection_manager().is_mount_online(mount):
-                existing_mount = connection.get_connection_manager().get_mount_info(mount)
-                if existing_mount and existing_mount['ip_address'] != self.client_address[0]:
-                    
-                    message_key = f"mount_occupied_{mount}_{existing_mount['ip_address']}"
-                    if anti_spam_logger.should_log(message_key):
-                        suppressed = anti_spam_logger.get_suppressed_count(message_key)
-                        if suppressed > 0:
-                            logger.log_warning(f"挂载点 {mount} 已被 {existing_mount['ip_address']} 占用，拒绝来自 {self.client_address[0]} 的连接 (已抑制{suppressed}条相似消息)")
-                        else:
-                            logger.log_warning(f"挂载点 {mount} 已被 {existing_mount['ip_address']} 占用，拒绝来自 {self.client_address[0]} 的连接")
-                    self.send_error_response(409, f"Mount point {mount} is already online from {existing_mount['ip_address']}")
-                    
-                    try:
-                        self.client_socket.close()
-                    except:
-                        pass
-                    return
-                elif existing_mount and existing_mount['ip_address'] == self.client_address[0]:
-                    logger.log_warning(f"检测到相同IP({self.client_address[0]})的重复连接，可能是连接异常，允许重新连接")
-                    
-                    connection.get_connection_manager().remove_mount_connection(mount, "相同IP重复连接")
-            
-            # 所有请求都必须通过完整的数据库验证，确保挂载点存在且密码正确
-            auth_header = headers.get('authorization', '')
-            # 严禁打印 auth_header：Basic 的前 50 字符即完整 base64(用户名:密码)
-            auth_scheme = auth_header.split(' ', 1)[0] if auth_header else 'None'
-            logger.log_info(f"handle_upload开始验证 {self.client_address}: mount={mount}, auth_scheme={auth_scheme}")
-            is_valid, message = self.verify_user(mount, auth_header)
-            
-            logger.log_info(f"handle_upload验证结果 {self.client_address}: is_valid={is_valid}, message={message}")
-            
-            if not is_valid:
-                logger.log_warning(f"handle_upload认证失败 {self.client_address}: {message}")
-                self.send_auth_challenge(message)
-                # 认证失败时直接关闭socket
-                try:
-                    self.client_socket.close()
-                except:
-                    pass
-                return
-             
-            try:
-                success, message = connection.get_connection_manager().add_mount_connection(mount, self.client_address[0], getattr(self, 'user_agent', 'Unknown'), getattr(self, 'ntrip_version', '1.0'), self.client_socket)
-                if not success:
-                    logger.log_warning(f"挂载点 {mount} 连接被拒绝: {message}")
-                    logger.log_info(f"连接拒绝详情 - 挂载点: {mount}, IP: {self.client_address[0]}, 原因: {message}")
-                    self.send_error_response(409, message)
-                    
-                    try:
-                        self.client_socket.close()
-                    except:
-                        pass
-                    return
+            decision = ntrip_registrar.SourceRegistrar(self.db_manager).register(
+                path, self.client_address[0], getattr(self, 'user_agent', 'Unknown'),
+                getattr(self, 'ntrip_version', '1.0'),
+                getattr(self, 'protocol_type', 'ntrip1_0'),
+                headers.get('authorization', ''),
+                ntrip1_password=getattr(self, 'ntrip1_password', ''),
+                client_socket=self.client_socket)
 
-                self.mount_connection_established = True
-                
-                if success:
-                    logger.log_info(f"挂载点 {mount} 已成功添加到连接管理器: {message}")
-                else:
-                    logger.log_warning(f"挂载点 {mount} 添加到连接管理器失败: {message}")
-            except Exception as e:
-                # 注册失败不能再回 200 开始收数据：那会让源站以为推流成功，
-                # 而管理页看不到挂载点、订阅端也拿不到数据，属于"静默失败"。
-                logger.log_error(f"添加挂载点 {mount} 到连接管理器时发生异常: {e}", exc_info=True)
-                self.send_error_response(500, "Failed to register mount point")
-                try:
-                    self.client_socket.close()
-                except Exception:
-                    pass
+            self.mount = decision.mount
+            if decision.username:
+                self.username = decision.username
+
+            if not decision.ok:
+                log_info(f"源站注册被拒 {self.client_address}: {decision.reason}")
+                _write_socket(self.client_socket, decision.response)
                 return
 
-            self.send_upload_success_response()
-            
-            username_for_log = getattr(self, 'username', mount) if hasattr(self, 'username') else mount
-            logger.log_mount_operation('upload_connected', mount, username_for_log)
-            
-            logger.log_info(f"=== 开始接收RTCM数据 ===: mount={mount}")
-            self._receive_rtcm_data(mount)
-        
+            self.mount_connection_established = True
+            _write_socket(self.client_socket, decision.response)
+
+            logger.log_info(f"=== 开始接收RTCM数据 ===: mount={self.mount}")
+            self._receive_rtcm_data(self.mount)
+
         except Exception as e:
             logger.log_error(f"处理上传请求异常: {e}", exc_info=True)
-            self.send_error_response(500, "Internal Server Error")
-    
+            _write_socket(self.client_socket, ntrip_response.error_response(
+                getattr(self, 'ntrip_version', '1.0'), 500,
+                "Internal Server Error",
+                protocol_type=getattr(self, 'protocol_type', 'ntrip1_0')))
+
     def handle_download(self, path, headers):
-        """处理下载请求"""
+        """下载订阅（thread 模式）：业务判定全部交给 ClientRegistrar。
+
+        200 响应由注册器作为 forwarder 的首包排进发送队列（`initial_data`），
+        保证它一定先于任何 RTCM 数据写出，且不会与发送线程抢写同一 socket。
+        """
         try:
-            
-            if path.strip().lower() in ['/', '', '/sourcetable']:
+            if path.strip().lower() in ntrip_registrar.SOURCETABLE_PATHS:
                 self._send_mount_list()
                 return
-            
-            mount = path.lstrip('/')
-            if not self.MOUNT_NAME_RE.match(mount):
-                self.send_error_response(400, "Invalid mount point name")
-                return
-            
-            self.mount = mount
 
-            auth_header = next((v for k, v in headers.items() if k.lower() == 'authorization'), '')
-            is_valid, message = self.verify_user(mount, auth_header, "download")
-            
-            if not is_valid:
-                self.send_auth_challenge(message)
-                return
-            
-            if not self.db_manager.check_mount_exists_in_db(mount):
-                self.send_error_response(404, "Mount point not found")
-                return
-            
-            # 消费侧可用判定：本地源在线 OR 外部 caster 缓存可用。
-            # 不能用 is_mount_online —— 外部挂载点按设计不进 online_mounts，
-            # 否则会与源站上传占用判定冲突（本地同名源站上线被 409 拒绝）。
-            ext = None
-            from . import external_caster
-            if config.EXTERNAL_CASTER_ENABLED:
-                ext = external_caster.get_manager()
-            is_external = not connection.is_mount_online(mount)
-            if is_external and not (ext and ext.is_mount_available(mount)):
-                logger.log_info(f"拒绝订阅离线挂载点 {mount} (客户端 {self.client_address[0]})")
-                self.send_error_response(404, "Mount point is offline")
-                return
-            
-            # 添加到连接管理器：限流判定 + 占位在同一把锁里完成。
-            # 原来先 verify_user 里读计数、再 add_user_connection 加计数，
-            # 两步之间没有锁保护，并发重连可以同时通过检查。
-            ok, reserve_error, connection_id = connection.try_reserve_slot(
-                self.username, mount, self.client_address[0],
-                user_agent=self.user_agent,
-                protocol_version=self.ntrip_version,
-                client_socket=None,
-                limit=MAX_CONNECTIONS_PER_USER
-            )
-            if not ok:
-                # 超限必须可见：原来只在 DEBUG 里，现场根本查不出"为什么 401"
-                log_warning(
-                    f"拒绝订阅: 用户 {self.username} 连接数超限 "
-                    f"(上限 {MAX_CONNECTIONS_PER_USER}), 挂载点 {mount}, "
-                    f"客户端 {self.client_address[0]}"
-                )
-                self.send_auth_challenge(reserve_error or
-                                         f"User connection limit exceeded (max: {MAX_CONNECTIONS_PER_USER})")
+            auth_header = next((v for k, v in headers.items()
+                                if k.lower() == 'authorization'), '')
+
+            decision = ntrip_registrar.ClientRegistrar(self.db_manager).register(
+                path, self.client_address[0],
+                getattr(self, 'user_agent', 'Unknown'),
+                getattr(self, 'ntrip_version', '1.0'),
+                getattr(self, 'protocol_type', 'ntrip2_0'),
+                auth_header, client_socket=self.client_socket)
+
+            self.mount = decision.mount
+            if decision.username:
+                self.username = decision.username
+
+            if not decision.ok:
+                log_info(f"订阅被拒 {self.client_address}: mount={decision.mount} "
+                         f"reason={decision.reason}")
+                _write_socket(self.client_socket, decision.response)
                 return
 
-            self.connection_id = connection_id
-            
-            # 添加客户端到转发器
-            try:
-                self.client_info = forwarder.add_client(self.client_socket, self.username, mount,
-                                                       self.user_agent, self.client_address, 
-                                                       self.ntrip_version, connection_id)
-                if not self.client_info:
-                    # 计数器必须回滚，否则连接数会持续漂移并误触发限流
-                    connection.remove_user_connection(self.username, connection_id)
-                    self.send_error_response(500, "Failed to add client")
-                    return
-            except Exception as e:
-                logger.log_error(f"添加客户端失败: {e}", exc_info=True)
-                connection.remove_user_connection(self.username, connection_id)
-                self.send_error_response(500, "Failed to add client")
-                return
+            self.connection_id = decision.connection_id
+            self.client_info = decision.client_info
+            self._ext_acquired = decision.ext_acquired
 
-            # 外部挂载点：在 add_client 成功后才占 relay（订阅即占号，不等 GGA），
-            # 限额失败要回滚已登记的客户端与连接槽位，避免泄漏。
-            self._ext_acquired = False
-            if is_external and ext:
-                holder = f'ntrip:{connection_id}'
-                if not ext.acquire(mount, holder):
-                    forwarder.remove_client(self.client_info)
-                    connection.remove_user_connection(self.username, connection_id)
-                    self.send_error_response(503, "External relay busy or unavailable")
-                    return
-                self._ext_acquired = True
-                if config.EXTERNAL_GGA_FORWARD:
-                    self._start_gga_reader(holder)
+            if decision.is_external and config.EXTERNAL_GGA_FORWARD:
+                self._start_gga_reader(decision.ext_holder)
 
-            self.send_download_success_response()
-            
-            logger.log_client_connect(self.username, mount, self.client_address[0], self.user_agent)
-            
             self._keep_connection_alive()
-        
+
         except Exception as e:
             logger.log_error(f"处理下载请求异常: {e}", exc_info=True)
             self._release_external()
-            self.send_error_response(500, "Internal Server Error")
-    
+            _write_socket(self.client_socket, ntrip_response.error_response(
+                getattr(self, 'ntrip_version', '1.0'), 500,
+                "Internal Server Error",
+                protocol_type=getattr(self, 'protocol_type', 'ntrip1_0')))
+
     def handle_http_get(self, path, headers):
         """处理普通HTTP GET请求"""
         try:
@@ -1247,6 +688,8 @@ a=control:*
                 dead_buffer = forwarder.get_forwarder().mount_buffers.get(mount)
             except Exception:
                 dead_buffer = None
+            # 同上：接管判定要用"本次连接自己的 socket"做身份校验
+            dead_socket = self.client_socket
 
             def delayed_cleanup():
                 """延迟清理函数（只清理本次连接遗留的状态）"""
@@ -1260,11 +703,11 @@ a=control:*
                     logger.log_warning(f"清理转发器缓冲区失败: {e}", 'ntrip')
 
                 try:
-                    # 源站已重连时不能删掉新连接的在线记录
-                    if connection.get_connection_manager().is_mount_online(mount):
-                        log_debug(f"挂载点 {mount} 已重新上线，跳过在线记录清理")
-                    else:
-                        connection.get_connection_manager().remove_mount_connection(mount)
+                    # 源站已重连时不能删掉新连接的在线记录：
+                    # 按名判在线有窗口（记录刚被同 IP 重连接管），
+                    # owner=本次连接的 socket 才是精确判据
+                    connection.get_connection_manager().remove_mount_connection(
+                        mount, '源站断开', owner=dead_socket)
                 except Exception as e:
                     log_warning(f"清理挂载点连接失败: {e}")
                 
@@ -1313,7 +756,6 @@ a=control:*
 
         t = threading.Thread(target=reader, name=f'ntrip-gga-{holder}', daemon=True)
         t.start()
-        self._gga_reader = t
 
     def _release_external(self):
         """幂等释放外部 relay 引用（正常断开、异常早退都要调用）"""
@@ -1374,247 +816,38 @@ a=control:*
                               f"挂载点 {self.mount} 客户端 {self.client_address[0]}", 'ntrip')
     
     def _send_mount_list(self):
-        """发送挂载点列表"""
+        """发送挂载点列表（字节构造见 ntrip_response.sourcetable）。"""
         try:
-            from . import config
-            from datetime import datetime
-            
-            mount_list = connection.generate_mount_list()
-            logger.log_debug(f"生成的挂载点列表: {mount_list}", 'ntrip')
-            
-            
-            content_lines = []
-            
-            # 添加CAS信息（Caster信息）
-            # 复用现有配置: server_name=author, server_port=NTRIP_PORT, operator=APP_NAME, network_name=author, website_url=APP_WEBSITE, fallback_ip=HOST
-            cas_line = f"CAS;{config.APP_AUTHOR};{config.NTRIP_PORT};{config.APP_NAME};{config.APP_AUTHOR};0;{config.CASTER_COUNTRY};{config.CASTER_LATITUDE};{config.CASTER_LONGITUDE};{config.HOST};0;{config.APP_WEBSITE}"
-            content_lines.append(cas_line)
-            
-            # 添加NET信息（Network信息）
-            net_line = f"NET;{config.APP_AUTHOR};{config.APP_AUTHOR};B;{config.CASTER_COUNTRY};{config.APP_WEBSITE};{config.APP_WEBSITE};{config.APP_CONTACT};none"
-            content_lines.append(net_line)
-            
-            # 添加STR表数据
-            content_lines.extend(mount_list)
-            
-            # 将内容转换为字符串
-            content_str = '\r\n'.join(content_lines) + '\r\n' if content_lines else '\r\n'
-            log_debug(f"挂载点列表内容长度: {len(content_str)}")
-            
-            if self.ntrip_version == "2.0":
-                # NTRIP 2.0格式 - 使用标准HTTP响应
-                current_time = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
-                
-                # 构建HTTP响应头
-                response_lines = [
-                    "HTTP/1.1 200 OK",
-                    f"Server: NTRIP 2RTK caster {config.APP_VERSION}",
-                    f"Date: {current_time}",
-                    "Ntrip-Version: Ntrip/2.0",
-                    f"Content-Length: {len(content_str.encode('utf-8'))}",
-                    "Content-Type: text/plain",
-                    "Connection: close",
-                    "",  # 空行分隔头部和内容
-                    content_str
-                ]
-                
-                response = '\r\n'.join(response_lines)
-                try:
-                    self.client_socket.sendall(response.encode('utf-8'))
-                    log_debug(f"发送NTRIP 2.0格式挂载点列表到 {self.client_address}")
-                except Exception as e:
-                    logger.log_error(f"发送NTRIP 2.0挂载点列表失败: {e}", exc_info=True)
-            else:
-                # NTRIP 1.0格式 - 使用SOURCETABLE格式
-                current_time = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
-                
-                response_lines = [
-                    "SOURCETABLE 200 OK",
-                    f"Server: NTRIP 2RTK caster {config.APP_VERSION}",
-                    f"Date: {current_time}",
-                    "Ntrip-Version: Ntrip/1.0",
-                    f"Content-Length: {len(content_str.encode('utf-8'))}",
-                    "Content-Type: text/plain",
-                    "Connection: close",
-                    "",  # 空行分隔头部和内容
-                    content_str,
-                    "ENDSOURCETABLE"
-                ]
-                
-                response = '\r\n'.join(response_lines)
-                log_debug(f"NTRIP 1.0响应内容: {repr(response[:200])}...")
-                try:
-                    self.client_socket.sendall(response.encode('utf-8'))
-                    log_debug(f"发送NTRIP 1.0格式挂载点列表到 {self.client_address}")
-                except Exception as e:
-                    logger.log_error(f"发送NTRIP 1.0挂载点列表失败: {e}", exc_info=True)
-            
+            content = ntrip_registrar.build_sourcetable_content()
+            _write_socket(self.client_socket,
+                ntrip_response.sourcetable(self.ntrip_version, content))
             log_debug(f"发送挂载点列表到 {self.client_address}")
-        
         except Exception as e:
             log_error(f"发送挂载点列表异常: {e}", exc_info=True)
-    
-    def send_upload_success_response(self):
-        """发送上传成功响应"""
-        if self.ntrip_version == "2.0":
-            self._send_response(
-                "HTTP/1.1 200 OK",
-                additional_headers=["Connection: keep-alive"]
-            )
-        else:
-            # NTRIP 1.0格式
-            try:
-                response = "ICY 200 OK\r\n\r\n"
-                self.client_socket.sendall(response.encode('utf-8'))
-            except Exception as e:
-                logger.log_error(f"发送上传成功响应失败: {e}", exc_info=True)
-    
-    def send_download_success_response(self):
-        """发送下载成功响应
 
-        NTRIP 2.0 采用「无 Content-Length、无 Transfer-Encoding 的裸字节流」，
-        由连接关闭界定消息边界（与主流 caster 一致，RTKLIB 等客户端按流读取）。
-        注意：既然走裸流，就绝不能再对数据做 chunked 包装。
-        """
-        if self.ntrip_version == "2.0":
-            self._send_response(
-                "HTTP/1.1 200 OK",
-                content_type="application/octet-stream",
-                additional_headers=["Connection: keep-alive", "Cache-Control: no-store"]
-            )
-        else:
-            # NTRIP 1.0格式 - 强制保持连接，忽略客户端的Connection: close
-            try:
-                response = "ICY 200 OK\r\nConnection: keep-alive\r\n\r\n"
-                self.client_socket.sendall(response.encode('utf-8'))
-                logger.log_debug(f"NTRIP 1.0下载响应已发送，保持长连接: {self.client_address}", 'ntrip')
-            except Exception as e:
-                logger.log_error(f"发送下载成功响应失败: {e}", exc_info=True)
-    
     def send_auth_challenge(self, message="Authentication required"):
-        """发送认证挑战
+        """发送认证挑战（只声明 Basic）。"""
+        _write_socket(self.client_socket, ntrip_response.auth_challenge(
+            self.ntrip_version, message,
+            protocol_type=getattr(self, 'protocol_type', 'ntrip2_0'),
+            session_id=id(self)))
 
-        只声明 Basic —— 本项目不再支持 Digest（实现已删除）。
-        原因：库里只存 PBKDF2 哈希，无法计算客户端期望的 HA1；旧实现的 nonce
-        也没有时效校验，一旦"修好"校验就会引入重放面。少一种方案不如明确一种。
-        """
-        realm = "NTRIP"
-        auth_headers = [f'WWW-Authenticate: Basic realm="{realm}"']
-
-        if self.ntrip_version == "2.0":
-            self._send_response(
-                "HTTP/1.1 401 Unauthorized",
-                content_type="text/plain",
-                content=message,
-                additional_headers=auth_headers
-            )
-        else:
-            # NTRIP 1.0格式
-            #
-            # 1.0 没有 header/body 的严格区分，客户端普遍只看首行 + 空行前的内容，
-            # 所以把 message 放在首行状态短语里（"SOURCETABLE 401 Unauthorized"）
-            # 之后、空行之前——RTKLIB / 大部分 CORS 客户端会把它当理由文本读出来。
-            # 原来 1.0 分支完全不用 message，客户端看到的字节和"密码错"一模一样，
-            # 现场无法区分"会话数占满"和"口令错误"。
-            try:
-                reason = ' '.join((message or 'Authentication required').split())
-                response = "SOURCETABLE 401 Unauthorized\r\n"
-                if reason.lower() != 'authentication required':
-                    response += f"X-Reason: {reason}\r\n"
-                for header in auth_headers:
-                    response += f"{header}\r\n"
-                response += "Content-Type: text/plain\r\n"
-                response += "\r\n"
-                response += reason + "\r\n"
-                self.client_socket.sendall(response.encode('utf-8'))
-            except Exception as e:
-                logger.log_error(f"发送认证挑战失败: {e}", exc_info=True)
-    
     def send_error_response(self, code, message):
-        """发送HTTP错误响应"""
-        if self.ntrip_version == "2.0":
-            # 获取标准HTTP状态消息
-            status_messages = {
-                400: "Bad Request",
-                401: "Unauthorized", 
-                404: "Not Found",
-                405: "Method Not Allowed",
-                409: "Conflict",
-                500: "Internal Server Error"
-            }
-            status_text = status_messages.get(code, "Error")
-            
-            self._send_response(
-                f"HTTP/1.1 {code} {status_text}",
-                content_type="text/plain",
-                content=message
-            )
-        else:
-            # NTRIP 1.0格式
-            try:
-                response = f"ERROR {code} {message}\r\n\r\n"
-                self.client_socket.sendall(response.encode('utf-8'))
-            except Exception as e:
-                logger.log_error(f"发送错误响应失败: {e}", exc_info=True)
-    
-    def _generate_standard_headers(self, additional_headers=None):
-        """生成标准HTTP响应头"""
-        current_time = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
-        headers = []
-        
-        # 根据协议版本添加相应头部
-        if self.protocol_type == "ntrip2_0":
-            # NTRIP 2.0必需头部字段（参考ntrip_header_element）
-            headers.append("Ntrip-Version: NTRIP/2.0")
-            headers.append("Cache-Control: no-cache, no-store, must-revalidate")
-            headers.append("Pragma: no-cache")
-            headers.append("Expires: 0")
-        elif self.protocol_type == "rtsp":
-            headers.append("CSeq: 1")
-            headers.append(f"Session: {id(self)}")
-        elif self.ntrip_version == "2.0":
-            headers.append("Ntrip-Version: NTRIP/2.0")
-        
-        # 通用头部字段
-        headers.append(f"Date: {current_time}")
-        headers.append(f"Server: {config.APP_NAME}/{config.VERSION}")
-        
-        # 安全相关头部
-        headers.append("X-Content-Type-Options: nosniff")
-        headers.append("X-Frame-Options: DENY")
-        
-        if additional_headers:
-            headers.extend(additional_headers)
-        
-        return "\r\n".join(headers) + "\r\n"
-    
-    def _send_response(self, status_line, content_type=None, content=None, additional_headers=None):
-        """发送标准化HTTP响应"""
-        try:
-            response = status_line + "\r\n"
-            
-            headers = []
-            if content_type:
-                headers.append(f"Content-Type: {content_type}")
-            if content:
-                # Content-Length 必须是字节数：中文响应按字符数计算会导致客户端提前截断、污染后续帧
-                body_bytes = content.encode('utf-8')
-                headers.append(f"Content-Length: {len(body_bytes)}")
-            
-            response += self._generate_standard_headers(headers + (additional_headers or []))
-            response += "\r\n"
-            
-            if content:
-                response += content
-            
-            self.client_socket.sendall(response.encode('utf-8'))
-            
-        except Exception as e:
-            if SHUTDOWN_EVENT.is_set():
-                logger.log_debug(f"关闭过程中发送响应中断: {e}", 'ntrip')
-                return
-            logger.log_error(f"发送响应失败: {e}", exc_info=True)
-    
+        """发送错误响应"""
+        _write_socket(self.client_socket, ntrip_response.error_response(
+            self.ntrip_version, code, message,
+            protocol_type=getattr(self, 'protocol_type', 'ntrip2_0'),
+            session_id=id(self)))
+
+    def _send_response(self, status_line, content_type=None, content=None,
+                       additional_headers=None):
+        """发送标准化 HTTP/RTSP 响应（薄包装）。"""
+        _write_socket(self.client_socket, ntrip_response.http_response(
+            status_line, content_type=content_type, content=content,
+            additional_headers=additional_headers,
+            protocol_type=getattr(self, 'protocol_type', 'ntrip2_0'),
+            ntrip_version=self.ntrip_version, session_id=id(self)))
+
     def _cleanup(self):
         """清理资源"""
         try:
@@ -1629,7 +862,9 @@ a=control:*
                     # 只有真正成功建立的挂载点连接才在断开时移除
                     if hasattr(self, 'mount_connection_established') and self.mount_connection_established:
                         # print(f">>> 移除挂载点连接 - 挂载点: {self.mount}")
-                        connection.remove_mount_connection(self.mount)
+                        # owner：同 IP 重连时新会话的在线记录不能被本次清理摘掉
+                        connection.remove_mount_connection(
+                            self.mount, owner=self.client_socket)
                     else:
                         # print(f">>> 跳过移除挂载点连接 - 挂载点: {self.mount} (连接未成功建立)")
                         pass
@@ -1644,7 +879,10 @@ a=control:*
 
 class NTRIPCaster:
     """NTRIP Caster服务器 - 使用线程池处理高并发连接"""
-    
+
+    # 见 EpollNTRIPCaster.io_mode：实现自证，不信配置。
+    io_mode = 'thread'
+
     def __init__(self, db_manager):
         self.server_socket = None
         self.running = False
@@ -1660,6 +898,10 @@ class NTRIPCaster:
 
         self.total_connections = 0
         self.rejected_connections = 0
+        # accept 层资源错误（EMFILE/ENFILE/ENOBUFS/ENOMEM）累计次数。
+        # 与 rejected_connections 分开：后者是业务主动拒绝，前者是系统资源
+        # 耗尽——两者运维动作完全不同（加限流 vs 调 nofile）。
+        self.accept_errors = 0
     
     def start(self):
         """启动NTRIP服务器"""
@@ -1693,7 +935,7 @@ class NTRIPCaster:
         
         self._start_connection_handler()
 
-        ntrip_urls = config.get_display_urls(config.NTRIP_PORT, "NTRIP服务器")
+        ntrip_urls = config.get_display_urls(config.NTRIP_PORT)
         if len(ntrip_urls) == 1:
             log_system_event(f'NTRIP服务器已启动，监听地址: {ntrip_urls[0]}')
         else:
@@ -1729,6 +971,17 @@ class NTRIPCaster:
                     self.rejected_connections += 1
             
             except socket.error as e:
+                # EMFILE/ENFILE（fd 用尽）/ ENOBUFS / ENOMEM 属于**可恢复**的
+                # 资源耗尽：绝对不能 break 掉 accept 循环，否则监听 socket 还
+                # 在 ESTAB，进程却再也不 accept，表现就是「服务挂着但不接新连接」。
+                # millipede 压测踩的就是这个坑（fd 1024 后静默超时）。这里退避
+                # 后继续，并把错误计数暴露给监控。
+                errno_ = getattr(e, 'errno', None)
+                if errno_ in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
+                    self.accept_errors += 1
+                    log_warning(f"接受连接资源耗尽(errno={errno_})，退避 0.5s 后重试: {e}")
+                    time.sleep(0.5)
+                    continue
                 if self.running:
                     log_error(f"接受连接异常: {e}", exc_info=True)
                 break
@@ -1743,31 +996,75 @@ class NTRIPCaster:
         log_debug("连接处理器已启动")
     
     def _connection_handler(self):
-        """连接处理器，从队列中取出连接并提交给线程池"""
+        """连接处理器，从队列中取出连接并提交给线程池
+
+        P0 假死修复（W0.4）：原实现里 `submit` 失败会把异常一路抛给外层
+        `except Exception`，那一步既不关 socket、不计拒绝、也不退避，于是
+        下一轮立刻从队列取到下一个连接再次失败，形成无 sleep 的纯自旋——
+        表现就是「CPU 100%、新连接全部无响应、fd 只增不减」。线程池撞到
+        OS 线程上限（`can't start new thread`）时必然复现。
+
+        现在分三层兜住：①提交前用 active_connections 做工作线程余量预判，
+        超了直接干净拒绝；②提交失败必须关 socket + 计拒绝；③失败后指数
+        退避，彻底消除自旋。真正的根治仍是 epoll（每连接不再占一个线程）。
+        """
+        submit_backoff = 0.0
         while self.running:
             try:
-                
+
                 client_socket, client_address = self.connection_queue.get(timeout=1.0)
 
-                # 先计数再提交：原来 submit 之后才 +=1，短连接可能在线程池里
-                # 已经跑完并执行了 -=1，计数器就永久漂到负数（在线数越跑越少）
+                # ① 工作线程余量预判：一个活跃连接固定占一个 worker，
+                # 所以 active_connections 就是线程占用量。等于上限时再提交
+                # 只会排队或抛 can't start new thread，不如提前干净拒绝。
                 with self.connection_lock:
-                    self.active_connections += 1
+                    at_worker_limit = self.active_connections >= MAX_WORKERS
+                    if not at_worker_limit:
+                        # 先计数再提交：原来 submit 之后才 +=1，短连接可能在线程池里
+                        # 已经跑完并执行了 -=1，计数器就永久漂到负数（在线数越跑越少）
+                        self.active_connections += 1
+                    else:
+                        self.rejected_connections += 1
 
+                if at_worker_limit:
+                    log_warning(
+                        f"工作线程已达上限 {MAX_WORKERS}，拒绝连接 {client_address}"
+                        f"（活跃 {self.active_connections}）"
+                    )
+                    try:
+                        client_socket.close()
+                    except OSError:
+                        pass
+                    continue
+
+                # ② 提交失败必须回收 socket 和计数，否则 fd/连接数双泄漏
                 try:
                     self.thread_pool.submit(self._handle_client_connection, client_socket, client_address)
-                except Exception:
+                except Exception as e:
                     with self.connection_lock:
                         self.active_connections -= 1
-                    raise
+                        self.rejected_connections += 1
+                    try:
+                        client_socket.close()
+                    except OSError:
+                        pass
+                    log_error(f"提交连接 {client_address} 到线程池失败，已拒绝: {e}")
+                    # ③ 指数退避（20ms → 1s 封顶），避免线程创建失败时空转
+                    submit_backoff = min(1.0, (submit_backoff or 0.02) * 2)
+                    time.sleep(submit_backoff)
+                    continue
 
+                submit_backoff = 0.0
                 log_info(f"连接 {client_address} 已提交给线程池处理")
-                
+
             except Empty:
-                
+
+                submit_backoff = 0.0
                 continue
             except Exception as e:
                 log_error(f"连接处理器异常: {e}", exc_info=True)
+                # 未知异常也不能裸转，否则同样会打满 CPU
+                time.sleep(0.1)
     
     def _handle_client_connection(self, client_socket, client_address):
         """处理单个客户端连接"""
@@ -1801,20 +1098,12 @@ class NTRIPCaster:
                 'active_connections': self.active_connections,
                 'total_connections': self.total_connections,
                 'rejected_connections': self.rejected_connections,
+                'accept_errors': self.accept_errors,
                 'queue_size': self.connection_queue.qsize(),
                 'max_connections': MAX_CONNECTIONS,
                 'max_workers': MAX_WORKERS,
                 'connection_queue_size': CONNECTION_QUEUE_SIZE
             }
-    
-    def log_performance_stats(self):
-        """记录性能统计信息"""
-        stats = self.get_performance_stats()
-        log_info(
-            f"性能统计 - 活跃连接: {stats['active_connections']}/{stats['max_connections']}, "
-            f"队列大小: {stats['queue_size']}/{stats['connection_queue_size']}, "
-            f"总连接: {stats['total_connections']}, 拒绝: {stats['rejected_connections']}"
-        )
     
     def stop(self):
         """停止NTRIP服务器"""

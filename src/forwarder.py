@@ -8,28 +8,74 @@ import threading
 from collections import deque
 from itertools import islice
 from threading import Lock, RLock
+from . import cluster_state
 from . import config
 from . import logger
 from . import connection
 
+# epoll 模式下 fd 的所有权归 reactor：forwarder 只允许"写"，不允许 close。
+# 这个钩子由 reactor 在启动时注册，收到客户端信息后投递到 reactor 线程执行
+# unregister + close。thread 模式下钩子为 None，行为与原来完全一致。
+_close_hook = None
+
+
+def set_close_hook(hook):
+    """注册"关闭客户端"的替代实现（epoll 模式专用）。
+
+    hook 的签名：`hook(client_info) -> None`，必须是非阻塞的（通常只是往
+    reactor 的命令队列里塞一个回调）。
+    """
+    global _close_hook
+    _close_hook = hook
+
+
+# epoll 模式下"有新数据了"的通知钩子：外部 relay 线程调 upload_data 之后，
+# 用它把 mount 名字投给 reactor，让数据立刻扇出，不用干等 100ms 兜底扫描。
+_fanout_notifier = None
+
+
+def set_fanout_notifier(fn):
+    global _fanout_notifier
+    _fanout_notifier = fn
+
 class RingBuffer:
     """环形缓冲区
 
-    同时受两个上限约束：
+    同时受三个上限约束：
       - max_age 秒的时间窗口（配置里 ring_buffer_size 的本意，避免只留 1~2 秒历史）
       - max_chunks 硬上限（防止上游突发小包把内存打满）
+      - soft_max 软上限（按订阅者数动态收紧，见 `set_soft_limit`）
     """
+    # 无人订阅时保留的块数：源站重连的首包补偿 + Web 解析足够用
+    IDLE_CHUNKS = 200
+
     def __init__(self, maxlen=None, max_age=None):
         self.maxlen = maxlen or getattr(config, 'RING_BUFFER_MAX_CHUNKS', 3000)
         self.max_age = max_age if max_age is not None else config.RING_BUFFER_SIZE
         self.buffer = deque(maxlen=self.maxlen)
+        self.soft_max = self.maxlen
         self.lock = Lock()
         self.total_bytes = 0
         self.total_messages = 0
         self.last_timestamp = time.time()
         self._write_index = 0
         self._read_index = 0
-        
+
+    def set_soft_limit(self, chunks):
+        """动态收紧/放宽块数上限（deque 的 maxlen 不可变，这里自己淘汰）。
+
+        为什么要动态：60 个挂载点 × 3000 块是"所有挂载点都被高频订阅"时的
+        上限，但绝大多数时间某个挂载点可能一个订阅者都没有。此时保留 3000 块
+        纯属占内存，而首包补偿只需要最近几块。
+        """
+        limit = max(16, min(self.maxlen, int(chunks)))
+        with self.lock:
+            if limit == self.soft_max:
+                return
+            self.soft_max = limit
+            while len(self.buffer) > self.soft_max:
+                self.buffer.popleft()
+
     def append(self, data, timestamp=None):
         """添加数据到环形缓冲区"""
         if timestamp is None:
@@ -47,6 +93,9 @@ class RingBuffer:
             if self.max_age and self.max_age > 0:
                 while self.buffer and timestamp - self.buffer[0]['timestamp'] > self.max_age:
                     self.buffer.popleft()
+            # 软上限：订阅者少的时候不用留那么长的历史
+            while len(self.buffer) > self.soft_max:
+                self.buffer.popleft()
             self.total_bytes += len(data)
             self.total_messages += 1
             self.last_timestamp = timestamp
@@ -87,45 +136,6 @@ class RingBuffer:
             items = list(islice(reversed(self.buffer), take))
             items.reverse()
             return [(it['timestamp'], it['data']) for it in items], latest
-    def get_since(self, timestamp):
-        """获取指定时间戳之后的数据"""
-        with self.lock:
-            if not self.buffer:
-                return []
-            
-            result = []
-            for item in self.buffer:
-                if item['timestamp'] > timestamp:
-                    result.append((item['timestamp'], item['data']))
-            
-            return result
-    
-    def get_latest(self, count=None):
-        """获取最新的数据"""
-        with self.lock:
-            if not self.buffer:
-                return []
-            
-            if count is None:
-                return [(item['timestamp'], item['data']) for item in self.buffer]
-            else:
-                items = list(self.buffer)[-count:] if count > 0 else []
-                return [(item['timestamp'], item['data']) for item in items]
-    
-    def get_range(self, start_index, end_index=None):
-        """根据索引范围获取数据"""
-        with self.lock:
-            if not self.buffer:
-                return []
-            
-            result = []
-            for item in self.buffer:
-                if item['index'] >= start_index:
-                    if end_index is None or item['index'] <= end_index:
-                        result.append((item['timestamp'], item['data']))
-            
-            return result
-    
     def get_stats(self):
         """获取缓冲区统计信息"""
         with self.lock:
@@ -149,16 +159,6 @@ class RingBuffer:
             self._write_index = 0
             self._read_index = 0
     
-    def is_full(self):
-        """检查缓冲区是否已满"""
-        with self.lock:
-            return len(self.buffer) >= self.maxlen
-    
-    def is_empty(self):
-        """检查缓冲区是否为空"""
-        with self.lock:
-            return len(self.buffer) == 0
-
 class SimpleDataForwarder:
     """简化的数据广播"""
     
@@ -172,6 +172,11 @@ class SimpleDataForwarder:
         self.mount_cursors = {}  # {mount_name: 已广播到的写序号}，每轮只切片一次供所有客户端共享
         
         self.clients = {}  # {mount_name: [client_info]}
+        # 反查索引：id(client_info) -> 在 clients[mount] 里的下标。
+        # 没有它就是 O(n) 的 list.remove：12,000 个订阅全部断开时，
+        # 每次删除都要线性扫 + 逐元素 dict 比较 → O(n²)，实测 3,000 条
+        # 断开烧掉 7.5 秒 100% CPU，期间 reactor 完全停摆（握手/源站全被饿死）。
+        self._client_pos = {}
         self.client_lock = RLock()
         
         self.subscribers = {}  # {mount_name: [socket_write_end]}
@@ -184,12 +189,15 @@ class SimpleDataForwarder:
         self.sender_count = max(1, int(getattr(config, 'SENDER_THREADS', 8) or 8))
         self.client_queue_size = max(1, int(getattr(config, 'CLIENT_SEND_QUEUE_SIZE', 200) or 200))
         # 单客户端积压字节上限：超过就跳到最新，防止慢客户端吃光内存
-        self.pending_max_bytes = max(64 * 1024, int(getattr(config, 'CLIENT_PENDING_MAX_BYTES', 1024 * 1024) or 1024 * 1024))
+        self.pending_max_bytes = max(64 * 1024, int(getattr(config, 'CLIENT_PENDING_MAX_BYTES', 262144) or 262144))
         # 积压停滞多久后放弃（秒）
         self.stall_timeout = max(5, int(getattr(config, 'DATA_SEND_TIMEOUT', 5) or 5) * 4)
         # 内核发送缓冲满后的重试退避（秒）
         self.retry_interval = 0.02
         self.running = False
+        # epoll 模式：不启 broadcast/sender 线程，扇出由 reactor 事件驱动。
+        # 两套游标同时推进会双倍 CPU + 数据重复/丢失（F1 强约束）。
+        self.event_driven = False
         
         self.stats = {
             'total_clients': 0,
@@ -201,21 +209,60 @@ class SimpleDataForwarder:
             'disconnected_clients': 0
         }
     
-    def start(self):
-        """启动广播线程与发送线程池"""
-        if self.running:
+    def set_event_driven(self, enabled: bool = True):
+        """声明"扇出由 reactor 负责"（幂等，start 前后都可调）。
+
+        **必须能一键切换**：如果 forwarder 已经以 thread 模式跑起来
+        （broadcast + 8 个 sender），再让 reactor 也扇出，就会出现两套写者
+        往同一个 socket 写数据 —— 字节交错、序号错乱，比不优化更糟。
+        这里把线程停掉，让 reactor 成为唯一写者。
+        """
+        enabled = bool(enabled)
+        if enabled == self.event_driven:
             return
-            
-        self.running = True
+        self.event_driven = enabled
+
+        if enabled:
+            threads = [self.broadcast_thread] + list(self.sender_threads)
+            for t in threads:
+                if t is not None and t.is_alive():
+                    t.join(timeout=2)
+            self.broadcast_thread = None
+            self.sender_threads = []
+            logger.log_system_event('数据转发器切换为事件驱动扇出（广播/发送线程已退出）')
+        elif self.running:
+            # 交还所有权（例如 epoll→thread 回退）：把线程重新拉起来
+            self._spawn_data_threads()
+            logger.log_system_event('数据转发器切回线程广播模式')
+
+    def _spawn_data_threads(self):
+        """拉起广播线程 + sender 线程池（thread 模式）。"""
         self.broadcast_thread = threading.Thread(target=self._broadcast_loop, daemon=True,
                                                  name='forwarder-broadcast')
         self.broadcast_thread.start()
 
         self.sender_threads = []
         for i in range(self.sender_count):
-            t = threading.Thread(target=self._sender_loop, daemon=True, name=f'forwarder-sender-{i}')
+            t = threading.Thread(target=self._sender_loop, daemon=True,
+                                 name=f'forwarder-sender-{i}')
             t.start()
             self.sender_threads.append(t)
+
+    def start(self):
+        """启动广播线程与发送线程池
+
+        epoll 模式下**一个都不启**：扇出改由 reactor 在源站读事件之后同步完成
+        （见 `drain_mount`）。保留 reconcile 线程：它只跟连接记账对账，
+        与数据面无关，两种模式都需要。
+        """
+        if self.running:
+            return
+
+        self.running = True
+        self.event_driven = getattr(config, 'IO_MODE', 'thread') == 'epoll'
+
+        if not self.event_driven:
+            self._spawn_data_threads()
 
         # 记账巡检：清幽灵 + 与转发器对账。
         # 这是兜底，不能代替"断开时正确移除"；但没有它，任何一次漏删都会
@@ -224,7 +271,10 @@ class SimpleDataForwarder:
                                                  name='forwarder-reconcile')
         self.reconcile_thread.start()
 
-        logger.log_system_event(f'数据转发器已启动（发送线程 {len(self.sender_threads)} 个）')
+        if self.event_driven:
+            logger.log_system_event('数据转发器已启动（事件驱动扇出，无广播/发送线程）')
+        else:
+            logger.log_system_event(f'数据转发器已启动（发送线程 {len(self.sender_threads)} 个）')
 
     def _reconcile_loop(self):
         """定期清理残留连接记录并记录对账结果"""
@@ -243,9 +293,10 @@ class SimpleDataForwarder:
     def stop(self):
         """停止广播线程与发送线程，并关闭所有客户端连接"""
         self.running = False
-        
-        if self.broadcast_thread and self.broadcast_thread.is_alive():
+
+        if self.broadcast_thread is not None and self.broadcast_thread.is_alive():
             self.broadcast_thread.join(timeout=5)
+        self.broadcast_thread = None
 
         # 先关 socket：发送线程可能正阻塞在 sendall 上（慢客户端，最长 DATA_SEND_TIMEOUT），
         # 关掉句柄能让它立即抛错返回，不用干等超时
@@ -256,17 +307,24 @@ class SimpleDataForwarder:
                     self._close_client(client_info)
 
         # 再发停止哨兵并回收发送线程
-        for _ in range(len(self.sender_threads)):
+        threads = list(self.sender_threads)
+        for _ in range(len(threads)):
             self.send_queue.put(None)
-        for t in self.sender_threads:
+        for t in threads:
             if t.is_alive():
                 t.join(timeout=2)
         self.sender_threads = []
-                    
+
         logger.log_system_event('数据转发器已停止')
     
-    def add_client(self, client_socket, user, mount, agent, addr, protocol_version, connection_id=None):
-        """添加客户端连接（同步方式）"""
+    def add_client(self, client_socket, user, mount, agent, addr, protocol_version, connection_id=None,
+                   initial_data=None):
+        """添加客户端连接（同步方式）
+
+        `initial_data`：在**加入发送队列之前**就放进 pending 的首包（epoll 模式
+        用来发送 `ICY/HTTP 200`）。这样 200 一定先于任何 RTCM 数据写出，
+        不会出现"reactor 和发送线程抢写同一 socket 导致响应与数据串包"。
+        """
         try:
             # 启用TCP Keep-Alive
             self._enable_keepalive(client_socket)
@@ -308,7 +366,7 @@ class SimpleDataForwarder:
                 'outbox': deque(),
                 'outbox_lock': Lock(),
                 'queued': False,
-                'pending': bytearray(),      # 已取出但尚未写进内核的数据
+                'pending': bytearray(initial_data or b''),      # 已取出但尚未写进内核的数据
                 'pending_messages': 0,
                 'pending_last_ts': None,
                 'pending_since': None,
@@ -324,18 +382,36 @@ class SimpleDataForwarder:
                 # 限制同用户同挂载点的连接数
                 if mount not in self.clients:
                     self.clients[mount] = []
-                
-                user_connections = [c for c in self.clients[mount] if c['user'] == user]
-                if len(user_connections) >= config.MAX_USERS_PER_MOUNT:
-                    
-                    oldest = min(user_connections, key=lambda x: x['connected_at'])
-                    self.remove_client(oldest)
-                
+
+                per_user_limit = self._per_user_mount_limit(user)
+                if per_user_limit > 0:
+                    user_connections = [c for c in self.clients[mount]
+                                        if c['user'] == user]
+                    if len(user_connections) >= per_user_limit:
+                        oldest = min(user_connections, key=lambda x: x['connected_at'])
+                        self.remove_client(oldest)
+
                 self.clients[mount].append(client_info)
+                self._client_pos[id(client_info)] = len(self.clients[mount]) - 1
                 
                 self.stats['total_clients'] += 1
                 self.stats['active_clients'] = sum(len(clients) for clients in self.clients.values())
-            
+
+            # 订阅者增减通知：S0 是空实现（真值就是上面的 self.clients），
+            # S1 多进程由它维护共享表里的 subs_mask 位 —— owner 只向
+            # "有订阅者的 shard" 广播，没有这条通知就退化成全量广播。
+            cluster_state.get_cluster_state().on_subscriber_change(mount, 1)
+
+            # 首包（200 响应）不需要等广播：立刻通知发送线程写出去。
+            # epoll 模式没有发送线程，首包留在 `pending` 里由 reactor 取走
+            # （见 reactor `_start_client`），这里绝不能往无消费者的队列里塞，
+            # 否则每个订阅连接都在 send_queue 里留一条死记录，长期运行会涨。
+            if initial_data and not self.event_driven:
+                with client_info['outbox_lock']:
+                    client_info['queued'] = True
+                self.send_queue.put(client_info)
+
+            self._refresh_buffer_limit(mount)
             logger.log_client_connect(user, mount, addr[0], protocol_version)
             return client_info
             
@@ -347,6 +423,21 @@ class SimpleDataForwarder:
                 pass
             raise
     
+    @staticmethod
+    def _per_user_mount_limit(user):
+        """单用户单挂载点连接上限；返回 0 表示不限。
+
+        `upload_only` 下所有下载客户端共用一个占位用户名（默认 anonymous），
+        那不是"同一用户多开"，而是一群互不相关的接收机。套用
+        MAX_USERS_PER_MOUNT（默认 3000）会让第 3001 个客户端把第 1 个踢掉——
+        实测 5,000 连接只能稳住 3,000 条，且日志里全是"正常断开"，极难定位。
+        """
+        if getattr(config, 'AUTH_MODE', 'full') == 'upload_only':
+            anon = getattr(config, 'ANONYMOUS_DOWNLOAD_USERNAME', 'anonymous')
+            if user == anon:
+                return 0
+        return int(getattr(config, 'MAX_USERS_PER_MOUNT', 3000) or 0)
+
     def _enable_keepalive(self, client_socket):
         """TCP Keep-Alive"""
         try:
@@ -398,26 +489,47 @@ class SimpleDataForwarder:
                 pending.clear()
             
             self._close_client(client_info)
-            
+
+            removed_from_list = False
             with self.client_lock:
-                
                 mount = client_info['mount']
-                if mount in self.clients and client_info in self.clients[mount]:
-                    self.clients[mount].remove(client_info)
-                    
-                    if not self.clients[mount]:
+                lst = self.clients.get(mount)
+                if lst is not None:
+                    # O(1) 删除：把尾元素换到被删位置，再 pop 尾部。
+                    # 顺序对广播/扇出无影响（每轮都要遍历全部客户端），
+                    # 换来的是 12k 批量断开从"秒级停摆"变成线性时间。
+                    idx = self._client_pos.pop(id(client_info), None)
+                    if idx is not None and 0 <= idx < len(lst) and lst[idx] is client_info:
+                        last = lst.pop()
+                        if last is not client_info:
+                            lst[idx] = last
+                            self._client_pos[id(last)] = idx
+                        removed_from_list = True
+                    elif client_info in lst:
+                        # 索引缺失（历史遗留对象 / 极端路径）：退回线性删除，
+                        # 正确性优先，不让索引缺失变成"删不掉"
+                        lst.remove(client_info)
+                        self._client_pos.pop(id(client_info), None)
+                        removed_from_list = True
+                    if not lst:
                         del self.clients[mount]
-                
+
                 self.stats['active_clients'] = sum(len(clients) for clients in self.clients.values())
                 self.stats['disconnected_clients'] += 1
+
+            if removed_from_list:
+                # 只在本进程真的摘掉一条订阅时通知（remove_client 是幂等的，
+                # `closed` 早退已经挡掉重复调用；这里再按"是否真从列表删掉"
+                # 兜一层，避免 S1 的共享计数被多减）。
+                cluster_state.get_cluster_state().on_subscriber_change(mount, -1)
             
             # 用 connection_id 精确移除单条连接。
             # 注意：这里**不再**在 conn_id 为空时退化成按挂载点兜底
             # （connection.remove_user_connection 的兜底现在只删最老的一条，
             #  不会再把同用户的其他健康会话一起打死）。
             conn_id = client_info.get('connection_id')
-            removed = connection.remove_user_connection(
-                client_info['user'], 
+            removed = cluster_state.get_cluster_state().release(
+                client_info['user'],
                 conn_id,
                 None if conn_id else client_info['mount']
             )
@@ -425,6 +537,7 @@ class SimpleDataForwarder:
             # 只让"真正移除了记账记录"的那一处写 disconnect 日志。
             # 原来 remove_client 内一次、_keep_connection_alive 的 finally 再一次，
             # 一次断开会产生两条日志，"已连接/已断开"计数对不上。
+            self._refresh_buffer_limit(client_info['mount'])
             if removed:
                 logger.log_client_disconnect(
                     client_info['user'], 
@@ -438,7 +551,19 @@ class SimpleDataForwarder:
             return False
     
     def _close_client(self, client_info):
-        """关闭客户端连接"""
+        """关闭客户端连接
+
+        epoll 模式下**不在这里 close**：fd 由 reactor 唯一持有，跨线程 close
+        会让 selector 里留下悬空的 fd 编号（被新连接复用时误注销）。
+        改为把 client_info 交给 reactor，由它在自己的线程里注销 + 关闭。
+        """
+        hook = _close_hook
+        if hook is not None:
+            try:
+                hook(client_info)
+                return
+            except Exception as e:
+                logger.log_debug(f"转发式关闭失败，回退直接关闭: {e}", 'ntrip')
         try:
             socket_obj = client_info['socket']
             socket_obj.close()
@@ -451,15 +576,28 @@ class SimpleDataForwarder:
 
         # 不能"先判断再取"：判断与 append 之间缓冲可能被 remove_mount_buffer 删掉，
         # 那样 self.mount_buffers[mount] 会抛 KeyError，直接把源站接收循环打断。
+        created = False
         with self.buffer_lock:
             buf = self.mount_buffers.get(mount)
             if buf is None:
                 buf = RingBuffer(maxlen=self.buffer_maxlen, max_age=self.buffer_max_age)
                 self.mount_buffers[mount] = buf
+                created = True
                 logger.log_mount_operation('buffer_created', mount)
             buf.append(data_chunk, timestamp)
+        if created:
+            # 锁外再按订阅者数收紧：buffer_lock 内不能取 client_lock（锁序）
+            self._refresh_buffer_limit(mount)
 
         self._send_to_subscribers(mount, data_chunk)
+
+        # 事件驱动模式：写入方可能不是 reactor 线程（外部 relay），
+        # 通知它"这个 mount 有新数据了"，把扇出延迟从 100ms 压到接近 0。
+        if self.event_driven and _fanout_notifier is not None:
+            try:
+                _fanout_notifier(mount)
+            except Exception as e:
+                logger.log_debug(f"扇出通知失败 {mount}: {e}", 'ntrip')
 
         try:
             connection.update_mount_data_stats(mount, len(data_chunk))
@@ -472,8 +610,12 @@ class SimpleDataForwarder:
                 self.mount_buffers[mount] = RingBuffer(maxlen=self.buffer_maxlen,
                                                        max_age=self.buffer_max_age)
                 logger.log_mount_operation('buffer_created', mount)
-                return True
-            return False
+                created = True
+            else:
+                created = False
+        if created:
+            self._refresh_buffer_limit(mount)
+        return created
     
     def remove_mount_buffer(self, mount):
         with self.buffer_lock:
@@ -484,11 +626,34 @@ class SimpleDataForwarder:
                 return True
             return False
     
+    def _refresh_buffer_limit(self, mount):
+        """按订阅者数调整该挂载点的环形缓冲软上限。
+
+        调用点必须在 client_lock **之外**：这里要取 buffer_lock，
+        而 upload_data 的路径是 buffer_lock -> （出锁）-> client_lock，
+        反过来就会 ABBA 死锁。
+        """
+        try:
+            with self.client_lock:
+                subs = len(self.clients.get(mount) or ())
+            with self.buffer_lock:
+                buf = self.mount_buffers.get(mount)
+            if buf is None:
+                return
+            if subs <= 0:
+                buf.set_soft_limit(RingBuffer.IDLE_CHUNKS)
+            else:
+                # 每个订阅者 30 块 ≈ 30 个推送周期，足够首包补偿；
+                # 上限仍是 maxlen，避免高频挂载点被削得太短
+                buf.set_soft_limit(max(RingBuffer.IDLE_CHUNKS, subs * 30))
+        except Exception as e:
+            logger.log_debug(f"调整缓冲上限失败 {mount}: {e}", 'ntrip')
+
     def _broadcast_loop(self):
-        """广播循环"""
+        """广播循环（thread 模式；event_driven 切换后立即退出）"""
         logger.log_system_event('数据广播循环开始运行')
-        
-        while self.running:
+
+        while self.running and not self.event_driven:
             try:
                 self._broadcast_data()
                 time.sleep(self.broadcast_interval)
@@ -541,6 +706,72 @@ class SimpleDataForwarder:
         # 处理"内核缓冲写满后残留"的客户端
         self._retry_stalled_sends()
 
+    def drain_mount(self, mount):
+        """取出该挂载点自上次扇出以来新增的数据（epoll 模式专用）。
+
+        返回 `[(client_info, refs), ...]`，`refs` 是 `[(timestamp, bytes), ...]`。
+        **同一批 refs 对象被该挂载点的所有客户端共享**——不复制 payload，
+        只传引用（S2 零拷贝）。reactor 侧把它们 append 进各自会话的写队列。
+
+        与 `_broadcast_data` 的分工：这里只推游标、算增量、判首包补偿，
+        不做任何 socket 写、不入队、不唤醒线程，因此可以在 reactor 线程里
+        直接调用；`_broadcast_data` 仍是 thread 模式的广播实现。
+
+        设计要点：
+        * `mount_cursors` 是"该挂载点已被扇出到哪个写序号"的唯一真相。
+          无论多慢的客户端都不能拖住它——慢客户端的滞后由它自己的 wbuf 体现。
+        * 首次扇出（`initialized=False`）从 `join_index` 补一次，
+          保证客户端拿到的是"加入那一刻之后"的数据，而不是从游标处开始漏一截。
+        """
+        with self.buffer_lock:
+            buf = self.mount_buffers.get(mount)
+            if buf is None:
+                return []
+
+            cursor = self.mount_cursors.get(mount)
+            if cursor is None:
+                # 首次有客户端订阅：从当前写位置开始，不回放历史数据
+                cursor = buf.current_index()
+
+            new_refs, new_cursor = buf.get_since_index(cursor)
+            self.mount_cursors[mount] = new_cursor
+
+            with self.client_lock:
+                clients = list(self.clients.get(mount, ()))
+
+            if not clients:
+                return []
+
+            plan = []
+            for client_info in clients:
+                if client_info.get('closed'):
+                    continue
+
+                if client_info.get('initialized'):
+                    if new_refs:
+                        plan.append((client_info, new_refs))
+                    continue
+
+                # 首包补偿：只补"加入之后"的数据
+                start = client_info.get('join_index')
+                if start is None:
+                    start = new_cursor
+                first_refs, _ = buf.get_since_index(start)
+                client_info['initialized'] = True
+                if first_refs:
+                    plan.append((client_info, first_refs))
+
+            return plan
+
+    def has_clients(self):
+        """是否有任何订阅客户端（决定 reactor 要不要开 100ms 兜底扇出）。"""
+        return bool(self.clients)
+
+    def mounts_with_clients(self):
+        """当前有客户端的挂载点列表（兜底扇出用，拷贝一份避免迭代中被改）。"""
+        with self.client_lock:
+            return list(self.clients.keys())
+
     def _enqueue(self, client_info, chunks):
         """把一批数据放进客户端待发队列（非阻塞）"""
         if client_info.get('closed'):
@@ -572,7 +803,7 @@ class SimpleDataForwarder:
 
     def _sender_loop(self):
         """发送线程主循环：从工作队列取客户端，把待发数据写出去"""
-        while self.running:
+        while self.running and not self.event_driven:
             try:
                 client_info = self.send_queue.get(timeout=0.5)
             except queue.Empty:
@@ -589,7 +820,10 @@ class SimpleDataForwarder:
                 # 网络类错误是常态（客户端掉线/重启），只记 debug，避免刷日志
                 if isinstance(e, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                   TimeoutError, BlockingIOError, ConnectionError, OSError)):
-                    logger.log_debug(f"客户端 {client_info['addr']} 已断开: {e}", 'ntrip')
+                    logger.log_client_event(
+                        ('client_disconnect_debug', client_info['mount']),
+                        f"客户端 {client_info['addr']} 已断开: {e}",
+                        'ntrip', 'debug')
                 else:
                     logger.log_warning(f"发送数据到客户端失败 ({client_info['addr']}): {e}", 'ntrip')
                 try:
@@ -799,7 +1033,7 @@ class SimpleDataForwarder:
                 ghost_ids = [c['connection_id']
                              for c in (cm.online_users.get(username) or [])]
             for cid in ghost_ids:
-                if connection.remove_user_connection(username, cid):
+                if cluster_state.get_cluster_state().release(username, cid):
                     ghost_cleared += 1
             if ghost_cleared:
                 logger.log_warning(f"强制断开用户 {username}: 额外清理 {ghost_cleared} 条幽灵记录")
@@ -937,10 +1171,13 @@ def stop_forwarder():
     forwarder.stop()
 
 
-def add_client(client_socket, user, mount, agent, addr, protocol_version, connection_id=None):
+def add_client(client_socket, user, mount, agent, addr, protocol_version,
+               connection_id=None, initial_data=None):
     """同步添加客户端（兼容原接口）"""
     try:
-        return forwarder.add_client(client_socket, user, mount, agent, addr, protocol_version, connection_id)
+        return forwarder.add_client(client_socket, user, mount, agent, addr,
+                                    protocol_version, connection_id,
+                                    initial_data=initial_data)
     except Exception as e:
         logger.log_error(f"添加客户端超时: {e}", 'ntrip')
         raise

@@ -58,3 +58,22 @@ nginx/ssl/*.pem
 
 # ===== 内部设计/流程方案（含内网 IP、账号、上游服务器与凭据线索，禁止入库）=====
 docs/
+
+# ===== 设计文档 / 测试报告（本地保留，不进版本库）=====
+# 根目录下 *-PLAN / *-REPORT / *-FINDINGS / *-ANALYSIS / *-REVIEW /
+# *-BUDGET / *-REFERENCE 都是改造期的内部材料：含目标机 IP、压测参数、
+# 绕过鉴权的调试开关，且随实验快速迭代，不适合与代码同版本发布。
+# 面向用户的教程（INSTALL/DOCKER/DEMO-TUTORIAL）与 README 不受影响。
+/*-PLAN.md
+/*-REPORT.md
+/*-FINDINGS.md
+/*-ANALYSIS.md
+/*-REVIEW.md
+/*-BUDGET.md
+/*-REFERENCE.md
+
+# ===== 压测夹具与原始日志（含目标机地址、凭据、数 MB 采样）=====
+.stress_tmp/
+stress_tmp/
+*_stress_results/
+gate_*.json

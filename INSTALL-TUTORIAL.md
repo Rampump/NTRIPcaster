@@ -1,6 +1,6 @@
 # NTRIP Caster Linux 系统安装教程
 
-在 Linux 系统上直接安装和部署 NTRIP Caster v2.3.8，支持 Debian、Ubuntu、CentOS、RHEL 等主流发行版。
+在 Linux 系统上直接安装和部署 NTRIP Caster v2.4.0，支持 Debian、Ubuntu、CentOS、RHEL 等主流发行版。
 
 ## 目录
 - [系统要求](#系统要求)
@@ -287,7 +287,7 @@ sudo nano /etc/2rtk/config.ini
 ```ini
 [app]
 name = 2RTK Ntrip Caster
-version = 2.3.8
+version = 2.4.0
 description = Ntrip Caster
 author = 2rtk
 contact = i@jia.im
@@ -295,7 +295,7 @@ website = https://2rtk.com
 
 [network]
 host = 0.0.0.0
-max_connections = 5000
+max_connections = 20000
 
 [ntrip]
 port = 2101
@@ -325,6 +325,46 @@ session_timeout = 3600
 # 演示模式：把站点开放给别人测试时设 true —— 只能新增用户/挂载点、启停解析，
 # 改、删、改管理员密码、重启服务一律 403
 demo_mode = false
+```
+
+#### 两组必须先想清楚的配置
+
+`config.ini.example` 里每一项都有注释，这里只强调两个会直接影响安全性和容量的：
+
+**① `[ntrip] auth_mode` —— 决定谁能拉数据**
+
+| 取值 | 语义 | 适用 |
+| --- | --- | --- |
+| `full`（默认） | 上传、下载都校验用户名/密码 | 按用户计费或鉴权的部署 |
+| `upload_only` | 只校验源站上传；下载端不校验密码 | 内网 / 受控网络 / 公网开放差分服务 |
+
+> ⚠️ `upload_only` 下，任何能连到 2101 端口的人都能拉取全部挂载点数据。
+> 挂载点存在性、离线判定、限流、记账、踢人全部照旧，跳过的只有"密码验证"。
+> 该模式下 `max_connections_per_user` 不生效（所有匿名连接共用一个占位名），
+> 要限并发请用 `[network] max_connections_per_ip`。
+
+**② `[io] mode` —— 决定数据面用哪套实现**
+
+```ini
+[io]
+mode = epoll         # thread | epoll | auto
+socket_rcvbuf = 16384
+socket_sndbuf = 16384
+```
+
+| 取值 | 说明 |
+| --- | --- |
+| `thread` | 回退模式，每连接一线程，任何平台可用 |
+| `epoll` | Linux 安装器默认，单 reactor，万级连接量级的内存/CPU 明显更优 |
+| `auto` | Linux 取 epoll，其余平台取 thread |
+
+改 `mode` 后重启生效；也可以用环境变量 `NTRIP_IO_MODE` 覆盖（优先级更高）。
+灰度上线、指标判读、回退步骤见 **`docs/ROLLBACK.md`**，容量实测见
+`MEMORY-BUDGET.md`。判断是否真的生效，只认启动日志里的这一行：
+
+```bash
+grep -h "io_mode=" /var/log/2rtk/*.log | tail -1
+# ... NTRIP 数据面已启动 - io_mode=epoll, 实现=EpollNTRIPCaster
 ```
 
 ### 5. 生成密钥和初始化数据库
@@ -672,9 +712,11 @@ EOF
 # 优化网络参数
 sudo tee -a /etc/sysctl.conf > /dev/null <<EOF
 # NTRIP Caster 网络优化
-net.core.somaxconn = 1024
-net.core.netdev_max_backlog = 5000
-net.ipv4.tcp_max_syn_backlog = 1024
+# somaxconn / syn_backlog 必须 >= [io] listen_backlog，否则 listen() 被内核静默截断
+# （现象：CPU 不高、内存够，但建连风暴里只连上一半，其余客户端 SYN 被丢）
+net.core.somaxconn = 32768
+net.ipv4.tcp_max_syn_backlog = 32768
+net.core.netdev_max_backlog = 65535
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_intvl = 60
 net.ipv4.tcp_keepalive_probes = 3
@@ -682,7 +724,17 @@ EOF
 
 # 应用系统参数
 sudo sysctl -p
+
+# 核对三项是否真的生效（缺一项都会在建连风暴里丢 SYN）
+sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog
+grep listen_backlog /etc/2rtk/config.ini
+ss -ltn 'sport = :2101'      # Send-Q 列应等于 listen_backlog
 ```
+
+> 三者关系：`listen(backlog)` 的 backlog 会被内核 **min(backlog, somaxconn)**
+> 截断；`tcp_max_syn_backlog` 管的是**半开连接（SYN 队列）**，不跟着调大的话
+> 建连风暴会先在 SYN 队列丢包。`.20` 实机验证结论见
+> `TARGET-20-EPOLL-STRESS-REPORT.md` §9。
 
 ### 2. 应用优化
 
@@ -1005,7 +1057,7 @@ sudo ufw delete allow 5757/tcp
 
 ---
 
-**版本信息：** NTRIP Caster v2.3.8  
+**版本信息：** NTRIP Caster v2.4.0
 **更新时间：** 2024年12月  
 **作者：** 2RTK Team  
 **许可证：** Apache 2.0

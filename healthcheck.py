@@ -13,12 +13,52 @@ import urllib.request
 import urllib.error
 import json
 import logging
-from typing import Dict, List, Tuple, Optional
+import configparser
+from typing import Dict, Tuple
 from pathlib import Path
 
-# 端口与数据目录均允许环境变量覆盖，避免改了 config.ini / compose 端口后探活误报
-WEB_PORT = int(os.environ.get('WEB_PORT', '5757'))
-NTRIP_PORT = int(os.environ.get('NTRIP_PORT', '2101'))
+# 端口与数据目录均允许环境变量覆盖；没有环境变量时读取服务实际使用的
+# config.ini，避免 systemd/手动执行健康检查时仍探默认端口。
+def _find_config_file():
+    explicit = os.environ.get('NTRIP_CONFIG_FILE')
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    for path in (
+        Path(__file__).with_name('config.ini'),
+        Path('/etc/2rtk/config.ini'),
+        Path('/app/config.ini'),
+        Path.cwd() / 'config.ini',
+    ):
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _read_service_config():
+    parser = configparser.ConfigParser(interpolation=None)
+    path = _find_config_file()
+    if path:
+        try:
+            parser.read(path, encoding='utf-8')
+        except (OSError, configparser.Error):
+            pass
+    return parser
+
+
+_CONFIG = _read_service_config()
+
+
+def _setting(env_name, section, option, default):
+    value = os.environ.get(env_name)
+    if value is None:
+        value = _CONFIG.get(section, option, fallback=str(default))
+    return str(value).strip()
+
+
+WEB_ENABLED = _setting(
+    'WEB_ENABLED', 'web', 'enabled', 'true').lower() in ('1', 'true', 'yes', 'on')
+WEB_PORT = int(_setting('WEB_PORT', 'web', 'port', 5757))
+NTRIP_PORT = int(_setting('NTRIP_PORT', 'ntrip', 'port', 2101))
 DATA_DIR = os.environ.get('DATA_DIR', '/app')
 
 # 配置日志
@@ -32,7 +72,8 @@ logger = logging.getLogger(__name__)
 class HealthChecker:
     """健康检查器"""
     
-    def __init__(self):
+    def __init__(self, web_enabled=None):
+        self.web_enabled = WEB_ENABLED if web_enabled is None else web_enabled
         self.checks = [
             self.check_web_service,
             self.check_ntrip_service,
@@ -42,6 +83,8 @@ class HealthChecker:
     
     def check_web_service(self) -> Tuple[bool, str]:
         """检查Web服务"""
+        if not self.web_enabled:
+            return True, "Web服务已关闭（web.enabled=false）"
         try:
             url = f'http://127.0.0.1:{WEB_PORT}/health'
             # 必须绕过环境里的 HTTP(S)_PROXY：容器继承代理变量时，
@@ -153,7 +196,7 @@ class HealthChecker:
         try:
             import shutil
             target = DATA_DIR if os.path.isdir(DATA_DIR) else os.getcwd()
-            total, used, free = shutil.disk_usage(target)
+            total, used, _ = shutil.disk_usage(target)
             usage_percent = used / total * 100
             
             if usage_percent < 90:

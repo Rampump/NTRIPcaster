@@ -93,6 +93,17 @@ INSTALL_DIR="/opt/2rtk"
 CONFIG_DIR="/etc/2rtk"
 LOG_DIR="/var/log/2rtk"
 SERVICE_NAME="${SERVICE_NAME:-2rtk}"
+# 12k 压测需要源站、WebSocket、诊断等额外 fd，连接上限留到 20000。
+TARGET_CONNECTIONS="${TARGET_CONNECTIONS:-20000}"
+case "$TARGET_CONNECTIONS" in
+    ''|*[!0-9]*)
+        echo -e "${RED}错误: TARGET_CONNECTIONS 必须是正整数，当前值: $TARGET_CONNECTIONS${NC}"
+        exit 1
+        ;;
+esac
+if [ "$TARGET_CONNECTIONS" -lt 12000 ]; then
+    echo -e "${YELLOW}提示: TARGET_CONNECTIONS=$TARGET_CONNECTIONS 小于 12,000，不满足目标压测口径${NC}"
+fi
 
 # 复用已有服务名（重要）：
 # 不同版本 / 不同机器上，本程序的服务单元名可能不是 2rtk（早期安装、用户改过、装过别的分支）。
@@ -247,6 +258,8 @@ if [ -f $INSTALL_DIR/config.ini.example ]; then
     # 更新配置文件中的路径（config.ini.example 里的实际字段名）
     sed -i "s|^path = .*|path = $INSTALL_DIR/data/2rtk.db|g" $CONFIG_DIR/config.ini
     sed -i "s|^log_dir = .*|log_dir = $LOG_DIR|g" $CONFIG_DIR/config.ini
+    sed -i "s|^max_connections = .*|max_connections = $TARGET_CONNECTIONS|g" $CONFIG_DIR/config.ini
+    sed -i "s|^mode = .*|mode = epoll|g" $CONFIG_DIR/config.ini
     
     # 生成随机密钥（example 里 secret_key 为空，替换空值行）
     RANDOM_KEY=$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 32 | head -n 1)
@@ -304,6 +317,8 @@ User=root
 WorkingDirectory=$INSTALL_DIR
 Environment="PATH=$INSTALL_DIR/venv/bin"
 Environment="NTRIP_CONFIG_FILE=$CONFIG_DIR/config.ini"
+# Debian/Ubuntu 安装固定走单 reactor；如平台不支持，main.py 会告警并回落 thread。
+Environment="NTRIP_IO_MODE=epoll"
 ExecStart=$INSTALL_DIR/venv/bin/python3 $INSTALL_DIR/main.py
 Restart=always
 RestartSec=5
@@ -315,9 +330,53 @@ KillMode=mixed
 StandardOutput=append:$LOG_DIR/main.log
 StandardError=append:$LOG_DIR/errors.log
 
+# —— 高并发必需的内核限制（压测缺陷 S-P0-3）——
+# 不设这些值，默认 TasksMax=626 + 8MB 线程栈 + vm.overcommit_memory=0 会让
+# 进程在 500 连接左右直接 "can't start new thread"，表现为"服务假死/新连接被拒"。
+LimitNOFILE=65536
+LimitNPROC=16384
+LimitSTACK=262144
+TasksMax=16384
+# OOM 时优先牺牲其他进程；无论怎么退出都由 Restart=always 拉起
+OOMScoreAdjust=-200
+# 如需给服务设内存上限，取消注释并按机器内存调整（例如 4G 机器设 3G）。
+# 注意：设得比实际需要小，会被 cgroup OOM-kill，表现为"跑一段时间自己重启"。
+#MemoryMax=3G
+
 [Install]
 WantedBy=multi-user.target
 EOF
+
+# 内核参数：listen backlog 与端口范围（容器/小机默认值偏小，高并发会静默拒绝）
+echo -e "${YELLOW}配置内核网络参数...${NC}"
+mkdir -p /etc/sysctl.d
+cat > /etc/sysctl.d/99-2rtk.conf << 'EOF'
+# 2RTK NTRIP Caster 高并发基线
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+# 网卡收包队列：突发建连（重启后 1 万客户端同时重连）时的第二道缓冲
+net.core.netdev_max_backlog = 65535
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_tw_reuse = 1
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+fs.file-max = 2097152
+# 旧线程模式（每连接一线程）在 2k 线程以上可能因 overcommit 策略创建失败；
+# epoll 模式固定个位数线程，不需要改。确实要用线程模式且遇到
+# "can't start new thread" 时再取消注释：
+# vm.overcommit_memory = 1
+#
+# ⚠️ 不要调大 net.ipv4.tcp_wmem / SO_SNDBUF：
+# millipede 把 SO_SNDBUF 设到 112KB 正是它 794MB 机器 OOM 的主因
+# （1.2 万连接 × 112KB ≈ 1.3GB 内核态不可回收内存）。
+# 本程序在 epoll 模式下靠"每连接 256KB 用户态上限 + 慢客户端断连"控制内存，
+# 内核发送缓冲保持系统默认值即可。
+EOF
+if sysctl --system > /dev/null 2>&1; then
+    echo -e "${GREEN}内核网络参数已应用${NC}"
+else
+    echo -e "${YELLOW}内核参数应用失败（部分容器环境不允许），已写入 /etc/sysctl.d/99-2rtk.conf，请手动执行 sysctl --system${NC}"
+fi
 
 # 创建日志轮转配置
 echo -e "${YELLOW}创建日志轮转配置...${NC}"
@@ -411,6 +470,68 @@ else
     echo -e "${RED}NTRIP Caster 服务启动失败，请检查日志: $LOG_DIR/errors.log${NC}"
 fi
 
+# 校验应用配置、进程 limits、systemd 和内核是否真的生效：
+# 装完就报告，别等压测到 5000 连接才发现应用上限或 backlog 没改。
+echo -e "${YELLOW}校验 12k 连接配置...${NC}"
+_config_max=$(awk -F= '/^max_connections[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$CONFIG_DIR/config.ini")
+_config_mode=$(awk -F= '/^mode[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$CONFIG_DIR/config.ini")
+_config_backlog=$(awk -F= '/^listen_backlog[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$CONFIG_DIR/config.ini")
+_somaxconn=$(sysctl -n net.core.somaxconn 2>/dev/null || echo 0)
+_syn_backlog=$(sysctl -n net.ipv4.tcp_max_syn_backlog 2>/dev/null || echo 0)
+_netdev_backlog=$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || echo 0)
+_tasksmax=$(systemctl show -p TasksMax --value "$SERVICE_NAME" 2>/dev/null || echo 0)
+_listen_q=$(ss -lntH 2>/dev/null | awk '$4 ~ /:2101$/ {print $3; exit}')
+
+echo "  应用 max_connections = ${_config_max:-?} (目标 $TARGET_CONNECTIONS)"
+echo "  应用 io mode = ${_config_mode:-?} (期望 epoll)"
+echo "  listen_backlog = ${_config_backlog:-?}"
+echo "  实际 listen Send-Q = ${_listen_q:-?}"
+echo "  somaxconn = ${_somaxconn:-?}"
+echo "  tcp_max_syn_backlog = ${_syn_backlog:-?}"
+echo "  netdev_max_backlog = ${_netdev_backlog:-?}"
+echo "  TasksMax = ${_tasksmax:-?}"
+
+_PID=$(systemctl show -p MainPID --value $SERVICE_NAME 2>/dev/null)
+if [ -n "$_PID" ] && [ "$_PID" != "0" ] && [ -r "/proc/$_PID/limits" ]; then
+    _nofile=$(awk '/Max open files/{print $4}' /proc/$_PID/limits)
+    _nproc=$(awk '/Max processes/{print $4}' /proc/$_PID/limits)
+    _stack=$(awk '/Max stack size/{print $4}' /proc/$_PID/limits)
+    echo "  Max open files = ${_nofile:-?} (期望 >=65536)"
+    echo "  Max processes = ${_nproc:-?} (期望 >=16384)"
+    echo "  Max stack size = ${_stack:-?} (期望 262144)"
+    if [ "${_nofile:-0}" != "unlimited" ] && [ "${_nofile:-0}" -lt 65536 ]; then
+        echo -e "${RED}警告: fd 上限未生效，高并发下新连接会被内核静默拒绝（EMFILE）${NC}"
+    fi
+    if [ "${_nproc:-0}" != "unlimited" ] && [ "${_nproc:-0}" -lt 16384 ]; then
+        echo -e "${YELLOW}提示: 进程数限制未生效，thread 回退模式可能无法创建足够线程${NC}"
+    fi
+    if [ "${_stack:-0}" != "unlimited" ] && [ "${_stack:-0}" -lt 262144 ]; then
+        echo -e "${YELLOW}提示: 线程栈限制未生效，thread 回退模式可能创建失败${NC}"
+    fi
+else
+    echo -e "${YELLOW}未能读取进程 limits（PID=${_PID:-?}），跳过进程级校验${NC}"
+fi
+
+if [ "${_config_mode:-}" != "epoll" ]; then
+    echo -e "${RED}警告: 安装配置不是 epoll，无法满足单进程 12k 目标${NC}"
+fi
+if [ "${_config_max:-0}" -lt "$TARGET_CONNECTIONS" ]; then
+    echo -e "${RED}警告: 应用 max_connections=${_config_max:-0} 小于目标 $TARGET_CONNECTIONS${NC}"
+fi
+if [ "$TARGET_CONNECTIONS" -ge 12000 ] && [ "${_listen_q:-0}" -lt "$TARGET_CONNECTIONS" ]; then
+    echo -e "${YELLOW}提示: listen backlog=${_listen_q:-0} 小于目标连接数，突发建连可能排队失败${NC}"
+fi
+if [ "${_somaxconn:-0}" -lt "${_config_backlog:-0}" ]; then
+    echo -e "${YELLOW}提示: somaxconn=${_somaxconn:-0} 小于 listen_backlog=${_config_backlog:-0}，listen() 会被内核截断${NC}"
+fi
+if [ "${_syn_backlog:-0}" -lt "$TARGET_CONNECTIONS" ]; then
+    echo -e "${YELLOW}提示: tcp_max_syn_backlog=${_syn_backlog:-0} 小于目标连接数${NC}"
+fi
+if [ "${_tasksmax:-0}" != "infinity" ] && [ "${_tasksmax:-0}" != "unlimited" ] \
+        && [ "${_tasksmax:-0}" -lt 16384 ]; then
+    echo -e "${YELLOW}提示: TasksMax=${_tasksmax:-0} 过低，systemd 可能限制进程/线程数${NC}"
+fi
+
 # 显示安装信息
 echo -e "${BLUE}=================================================${NC}"
 echo -e "${GREEN}2RTK NTRIP Caster 安装完成！${NC}"
@@ -419,6 +540,8 @@ echo -e "${YELLOW}安装目录:${NC} $INSTALL_DIR"
 echo -e "${YELLOW}配置目录:${NC} $CONFIG_DIR"
 echo -e "${YELLOW}日志目录:${NC} $LOG_DIR"
 echo -e "${YELLOW}NTRIP 端口:${NC} 2101"
+echo -e "${YELLOW}目标连接数:${NC} $TARGET_CONNECTIONS"
+echo -e "${YELLOW}数据面 IO 模式:${NC} epoll"
 echo -e "${YELLOW}Web 管理界面:${NC} http://服务器IP:5757"
 echo -e "${YELLOW}Nginx 代理:${NC} http://服务器IP"
 echo -e "${BLUE}------------------------------------------------${NC}"

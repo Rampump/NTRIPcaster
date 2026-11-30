@@ -6,9 +6,42 @@ import os
 import sys
 import logging
 from logging.handlers import RotatingFileHandler
-from datetime import datetime
+
+
+class _ThrottledRotatingFileHandler(RotatingFileHandler):
+    """把轮转尺寸检查从"每行一次"降到"每 4MB 一次"。
+
+    标准 `RotatingFileHandler.shouldRollover` 每写一条记录都要
+    `self.stream.seek(0, 2)` + `tell()`（真实 lseek/fstat）。在 eMMC/SD 卡上
+    这是毫秒级系统调用：建连风暴时每秒 ~500 行日志 = 每秒 500 次磁盘探测，
+    py-spy 抓到的现场就是 reactor 线程卡在 shouldRollover → os.path.exists。
+
+    这里用内存计数器累计已写字节，只有跨过 4MB 才做一次真实检查。
+    maxBytes 默认 10MB，因此轮转最多晚 4MB 发生 —— 对可用性无影响。
+    """
+
+    _CHECK_EVERY = 4 * 1024 * 1024
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pending = 0
+
+    def emit(self, record):
+        try:
+            # getMessage() 不含时间戳/前缀（约 100 字节），对 4MB 粒度足够精确
+            self._pending += len(record.getMessage()) + 64
+        except Exception:
+            pass
+        super().emit(record)
+
+    def shouldRollover(self, record):
+        if self.maxBytes <= 0 or self._pending < self._CHECK_EVERY:
+            return False
+        self._pending = 0
+        return super().shouldRollover(record)
 from pathlib import Path
 import threading
+import time
 
 # 导入配置
 try:
@@ -29,6 +62,100 @@ except ImportError:
         DEBUG = False
     
     config = DefaultConfig()
+
+class _KeySampler:
+    """按 key 限频：同一 key 每 interval 秒最多放行一次。
+
+    与 AntiSpamLogger 的区别：那个是"窗口内最多 N 条"，这个是"每 N 秒 1 条"，
+    适合"每个用户每分钟一条"这类审计日志。带容量上限，防止 key 无限增长
+    （客户端可以伪造用户名，不设上限就是内存泄漏）。
+    """
+
+    __slots__ = ('interval', 'max_keys', '_seen', '_lock')
+
+    def __init__(self, interval=60.0, max_keys=4096):
+        self.interval = interval
+        self.max_keys = max_keys
+        self._seen = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key) -> bool:
+        now = time.time()
+        with self._lock:
+            last = self._seen.get(key)
+            if last is not None and now - last < self.interval:
+                return False
+            if len(self._seen) >= self.max_keys:
+                horizon = now - self.interval
+                for k, ts in list(self._seen.items()):
+                    if ts < horizon:
+                        del self._seen[k]
+                if len(self._seen) >= self.max_keys:
+                    self._seen.clear()
+            self._seen[key] = now
+            return True
+
+
+class _SuppressCounter:
+    """按 key 限频，并统计被抑制了多少条，供下一次放行时一并播报。
+
+    与 `_KeySampler` 的区别只有一个：多记一个 per-key 的抑制计数。之所以不
+    直接给 `_KeySampler` 加字段，是为了不动认证成功日志那条热路径的数据结构
+    （那条路径每次建连都会走，多一次 dict 操作就是白给）。
+
+    播报抑制数很重要：只把日志从 250 行/s 砍到 1 条/min，运维会误以为"只有
+    一个客户端在重试"。带上计数才是"一条日志 + 完整信息量"。
+    """
+
+    __slots__ = ('interval', 'max_keys', '_seen', '_suppressed', '_lock')
+
+    def __init__(self, interval=60.0, max_keys=2048):
+        self.interval = float(interval)
+        self.max_keys = int(max_keys)
+        self._seen = {}          # key -> 上次放行的时间戳
+        self._suppressed = {}    # key -> 自上次放行以来被抑制的条数
+        self._lock = threading.Lock()
+
+    def allow(self, key):
+        """返回 (是否放行, 期间被抑制的条数)。"""
+        now = time.time()
+        with self._lock:
+            last = self._seen.get(key)
+            if last is not None and now - last < self.interval:
+                self._suppressed[key] = self._suppressed.get(key, 0) + 1
+                return False, 0
+            if len(self._seen) >= self.max_keys:
+                # 客户端可以伪造挂载点名，不设上限就是内存泄漏；
+                # 先清过期，还满就整体丢弃（宁可多打一条，也不能涨内存）
+                horizon = now - self.interval
+                for k, ts in list(self._seen.items()):
+                    if ts < horizon:
+                        del self._seen[k]
+                        self._suppressed.pop(k, None)
+                if len(self._seen) >= self.max_keys:
+                    self._seen.clear()
+                    self._suppressed.clear()
+            self._seen[key] = now
+            return True, self._suppressed.pop(key, 0)
+
+    def reset(self):
+        with self._lock:
+            self._seen.clear()
+            self._suppressed.clear()
+
+
+_auth_log_sampler = _KeySampler(interval=60.0, max_keys=8192)
+
+# 拒绝类日志（离线挂载点 404 等）按 key 限频。现场：源站闪断 3 秒，
+# 616 个订阅同时重连 → 每秒 250 行一模一样的 404，日志本身成了 eMMC 上的
+# 写放大源（`_ThrottledRotatingFileHandler` 只省了 stat，省不了 write）。
+# 60s 与认证成功日志的采样窗口保持一致，运维看日志的节奏是同一个。
+_reject_log_sampler = _SuppressCounter(interval=60.0, max_keys=4096)
+
+# 连接/断开各写一条完整审计会在一批接收机同时掉线时刷满 ntrip.log。
+# 按“事件类型 + 挂载点”采样；被抑制条数会在下一次放行时补报。
+_client_event_sampler = _SuppressCounter(interval=60.0, max_keys=4096)
+
 
 class NTRIPLogger:
     """
@@ -84,7 +211,7 @@ class NTRIPLogger:
         logger.handlers.clear()
         
         file_path = os.path.join(config.LOG_DIR, filename)
-        file_handler = RotatingFileHandler(
+        file_handler = _ThrottledRotatingFileHandler(
             file_path,
             maxBytes=config.LOG_MAX_SIZE,
             backupCount=config.LOG_BACKUP_COUNT,
@@ -112,7 +239,7 @@ class NTRIPLogger:
         root_logger.handlers.clear()
         
         main_file_path = os.path.join(config.LOG_DIR, config.LOG_FILES['main'])
-        main_handler = RotatingFileHandler(
+        main_handler = _ThrottledRotatingFileHandler(
             main_file_path,
             maxBytes=config.LOG_MAX_SIZE,
             backupCount=config.LOG_BACKUP_COUNT,
@@ -123,7 +250,7 @@ class NTRIPLogger:
         root_logger.addHandler(main_handler)
         
         error_file_path = os.path.join(config.LOG_DIR, config.LOG_FILES['errors'])
-        error_handler = RotatingFileHandler(
+        error_handler = _ThrottledRotatingFileHandler(
             error_file_path,
             maxBytes=config.LOG_MAX_SIZE,
             backupCount=config.LOG_BACKUP_COUNT,
@@ -228,14 +355,30 @@ class NTRIPLogger:
     def log_client_connect(self, username, mount, client_ip, ntrip_version):
         """记录客户端连接日志"""
         message = f"Client connected: {username}@{mount} from {client_ip} (NTRIP {ntrip_version})"
-        self.get_logger('ntrip').info(message)
+        return self.log_client_event(('client_connect', mount), message)
     
     def log_client_disconnect(self, username, mount, client_ip, reason=''):
         """记录客户端断开连接日志"""
         message = f"Client disconnected: {username}@{mount} from {client_ip}"
         if reason:
             message += f" (Reason: {reason})"
-        self.get_logger('ntrip').info(message)
+        return self.log_client_event(('client_disconnect', mount), message)
+
+    def log_client_event(self, key, message, module='ntrip', level='info'):
+        """限频记录连接/断开事件，并保留被抑制条数。"""
+        if isinstance(key, (tuple, list)):
+            key = ':'.join(str(k) for k in key)
+        allowed, suppressed = _client_event_sampler.allow(key)
+        if not allowed:
+            return False
+        if suppressed:
+            message += (f"（最近 {_client_event_sampler.interval:.0f} 秒另有 "
+                        f"{suppressed} 条同类事件未记录）")
+        if level == 'debug':
+            self.log_debug(message, module)
+        else:
+            self.log_info(message, module)
+        return True
     
     def log_data_transfer(self, mount, bytes_sent, client_count):
         """记录数据传输日志"""
@@ -252,14 +395,20 @@ class NTRIPLogger:
         self.get_logger('ntrip').info(message)
     
     def log_authentication(self, username, mount, success, client_ip, reason=''):
-        """记录认证日志"""
+        """记录认证日志
+
+        成功日志按 `(username, mount)` 每 60 秒采样一条：epoll 模式下 12,000 个
+        客户端重连会瞬间产生 12,000 行同样的日志，磁盘 IO 反过来拖慢认证线程。
+        失败日志**不采样**——安全审计需要完整的爆破痕迹。
+        """
         status = 'SUCCESS' if success else 'FAILED'
         message = f"Authentication {status}: {username}@{mount} from {client_ip}"
         if reason:
             message += f" (Reason: {reason})"
         
         if success:
-            self.get_logger('ntrip').info(message)
+            if _auth_log_sampler.allow(f'{username}@{mount}'):
+                self.get_logger('ntrip').info(message)
         else:
             self.get_logger('error').warning(message)
     
@@ -359,6 +508,32 @@ def log_warning(message, module='main'):
     logger_instance = init_logging()
     logger_instance.log_warning(message, module)
 
+
+def log_reject_sampled(key, message, module='ntrip'):
+    """限频地记录一条"拒绝"日志，返回是否真正写出。
+
+    key 决定限频粒度：`('mount_offline', mount)` 这种二元组最合适 ——
+    按挂载点而不是按客户端 IP，因为一次源站闪断会让**所有**订阅同时 404，
+    按 IP 限频等于没限（同 IP 也常常是同一个 NAT 后面的一批接收机）。
+
+    被抑制的条数会拼在下一条放行的日志尾巴上，保证信息量不丢。
+
+    走 `NTRIPLogger.log_info` 而不是裸 `get_logger().info`：原路径会把这条
+    推送 Web 实时日志面板，限频后正好顺带治住 616 个订阅同时重连把面板刷爆
+    （那条 push 再经由 SocketIO 广播，代价比写文件高得多）。
+    """
+    if isinstance(key, (tuple, list)):
+        key = ':'.join(str(k) for k in key)
+    allowed, suppressed = _reject_log_sampler.allow(key)
+    if not allowed:
+        return False
+    if suppressed:
+        message += (f"（最近 {_reject_log_sampler.interval:.0f} 秒另有 "
+                    f"{suppressed} 条同类拒绝未记录）")
+    init_logging().log_info(message, module)
+    return True
+
+
 def log_error(message, module='error', exc_info=False):
     """记录错误日志"""
     logger_instance = init_logging()
@@ -388,6 +563,10 @@ def log_client_disconnect(username, mount, client_ip, reason=''):
     """记录客户端断开连接日志"""
     logger_instance = init_logging()
     logger_instance.log_client_disconnect(username, mount, client_ip, reason)
+
+def log_client_event(key, message, module='ntrip', level='info'):
+    """限频记录客户端连接/断开事件。"""
+    return init_logging().log_client_event(key, message, module, level)
 
 def log_data_transfer(mount, bytes_sent, client_count):
     """记录数据传输日志"""
@@ -438,6 +617,4 @@ def shutdown_logging():
 
 
 logger = get_logger('main')
-ntrip_logger = get_logger('ntrip')
-error_logger = get_logger('error')
 

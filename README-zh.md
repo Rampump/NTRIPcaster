@@ -68,6 +68,30 @@ docker run -d --name ntrip-caster -p 2101:2101 -p 5757:5757 ccr.ccs.tencentyun.c
 | NTRIP 服务： | `ntrip://yourserverip:2101` |
 | 默认账号： | `admin` / `admin123` —— **请立即修改默认密码** |
 
+## 数据面：thread 与 epoll
+
+数据面有两套可互换的实现，一个开关切换：
+
+| `[io] mode` / `NTRIP_IO_MODE` | 行为 |
+|---|---|
+| `thread`（默认） | 每连接一线程，原始实现，任何平台可用 |
+| `epoll` | 单 reactor 事件驱动，仅 Linux；每连接约 5–7KB RSS，每 1,000 订阅约 6% 单核 |
+| `auto` | Linux 走 epoll，其他平台走 thread |
+
+启动日志里必有一行说明当前跑在哪套上：`io_mode=epoll, 实现=EpollNTRIPCaster`。
+在不支持 `EpollSelector` 的平台（Windows / macOS）配 `epoll` 会自动回落 `thread`
+并打一条告警，而不是起不来。
+
+Linux 6.6 实测（12,000 订阅、每连接 1KB/s、794MB cgroup 上限）：零掉线，
+112MB RSS + 34MB 内核 socket 缓冲，8 线程，单核 40%。单核天花板约 8,000 条
+@1Hz，要更高只能多进程分片或把扇出下移到 C。
+
+切 epoll 前请先确认三件事：`ulimit -n` ≥ 目标连接数、`net.core.somaxconn` 与
+`net.ipv4.tcp_max_syn_backlog` 都 ≥ `[io] listen_backlog`（默认 32768）。
+三项缺一就会在建连风暴里丢 SYN，表现为"CPU 内存都正常但只连上一半"。
+灰度与回退：`NTRIP_IO_MODE` 从 `thread` 切 `epoll` 再删掉环境变量回到默认，
+三个阶段服务行为应完全一致（转发字节逐一相同）；回退只需删掉这个环境变量后重启。
+
 ## 外部 Caster 中继（可选）
 
 默认关闭。设置 `EXTERNAL_CASTER_ENABLED=true` 后，管理员可在「设置 → 外部 Caster」配置上游地址、端口、账号与账号池。`EXTERNAL_CASTER_UI_ENABLED=false` 可在测试服务器上只开后端中继、隐藏前端配置入口。
@@ -87,7 +111,7 @@ docker run -d --name ntrip-caster -p 2101:2101 -p 5757:5757 ccr.ccs.tencentyun.c
 - 无人订阅 5 秒（宽限期）或空闲 60 秒后自动关闭中继。SOURCETABLE 每 6 小时刷新一次，失败指数退避（最长 24 小时）；按需刷新单飞、每小时最多 2 次，带 15 分钟冷却与 10 分钟负缓存。
 - 可在 `[external_caster]` 调整：`max_relays_per_source`、`max_relays`、`max_subscribers_per_mount`、`relay_grace`、`relay_idle`、`str_refresh`、`str_demand_cooldown`、`str_negative_ttl`。默认的单源 4 条适用于未声明上限的宽松源；对声明了单用户连接数的 Caster（例如 3 条），应将 `max_relays_per_source` 设为该值或更低（如 2），留出余量。
 
-详细设计见 `docs/external-caster-relay-design.md`。
+详细设计以 `config.ini.example` 中 `[external_caster]` 段的行内注释为准。
 
 ## 致谢
 

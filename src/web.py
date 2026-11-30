@@ -5,9 +5,6 @@ web.py - Web管理模块
 """
 
 import time
-import json
-import logging
-import psutil
 import re
 import uuid
 from datetime import datetime
@@ -20,10 +17,10 @@ from flask import (Flask, render_template_string, request, redirect, url_for, se
 import os
 from flask_socketio import SocketIO, emit, join_room, leave_room
 
-from .database import DatabaseManager, KEEP_USER_BINDING
+from .database import KEEP_USER_BINDING
 from . import config
 from . import logger
-from .logger import log_debug, log_info, log_warning, log_error, log_critical, log_web_request, log_system_event
+from .logger import log_debug, log_info, log_warning, log_error, log_web_request, log_system_event
 from . import connection
 from . import forwarder
 from .rtcm2_manager import parser_manager as rtcm_manager
@@ -140,22 +137,6 @@ class WebManager:
 
         # 演示模式启动自检（仅告警，不重置口令）
         self._demo_self_check()
-    
-    def _format_uptime_simple(self, uptime_seconds):
-        """格式化运行时间（简单版本）"""
-        try:
-            days = int(uptime_seconds // 86400)
-            hours = int((uptime_seconds % 86400) // 3600)
-            minutes = int((uptime_seconds % 3600) // 60)
-            
-            if days > 0:
-                return f"{days}天{hours}小时{minutes}分钟"
-            elif hours > 0:
-                return f"{hours}小时{minutes}分钟"
-            else:
-                return f"{minutes}分钟"
-        except:
-            return "0分钟"
     
     def _client_ip(self):
         """获取客户端 IP
@@ -756,7 +737,6 @@ class WebManager:
             """重启程序API"""
             try:
                 import os
-                import sys
                 import threading
                 
                 def delayed_restart():
@@ -1598,10 +1578,12 @@ class WebManager:
         def api_mount_online_status(mount_name):
             """检查挂载点是否在线"""
             try:
-                is_online = connection.is_mount_available(mount_name)
+                from . import cluster_state
+                _cs = cluster_state.get_cluster_state()
+                is_online = _cs.mount_available(mount_name)
                 mount_info = None
                 source_type = 'local'
-                if connection.is_mount_online(mount_name):
+                if _cs.mount_online(mount_name):
                     mount_info = connection.get_connection_manager().get_mount_info(mount_name)
                 elif is_online:
                     source_type = 'external'
@@ -1919,11 +1901,6 @@ class WebManager:
             external_caster.get_manager().unblock_agent_profile(profile_id)
             return jsonify({'success': True})
 
-    
-    def _ensure_forwarder_started(self):
-        """确保forwarder已启动（已在main.py中启动，此方法保留用于兼容性）"""
-        # forwarder已经在main.py中启动，这里不需要重复启动
-        pass
     
     def _register_socketio_events(self):
         """注册SocketIO事件"""

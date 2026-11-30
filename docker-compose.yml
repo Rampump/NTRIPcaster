@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
       args:
         - BUILDKIT_INLINE_CACHE=1
-    image: ntripcaster:2.3.8
+    image: ntripcaster:2.4.0
     container_name: ntrip-caster
     hostname: ntrip-caster
     restart: unless-stopped
@@ -27,6 +27,10 @@ services:
       - DATABASE_PATH=/app/data/2rtk.db
       - LOG_DIR=/app/logs
       - DATA_DIR=/app/data
+      - NTRIP_IO_MODE=${NTRIP_IO_MODE:-epoll}
+      - NTRIP_LISTEN_BACKLOG=${NTRIP_LISTEN_BACKLOG:-32768}
+      - NTRIP_SOCKET_RCVBUF=${NTRIP_SOCKET_RCVBUF:-16384}
+      - NTRIP_SOCKET_SNDBUF=${NTRIP_SOCKET_SNDBUF:-16384}
       # 演示模式：.env 里 DEMO_MODE=true 即可开启，无需改 config.ini
       - DEMO_MODE=${DEMO_MODE:-false}
       # 数据页公开 / 解析并发：同样可用 .env 覆盖，不必进容器改卷里的 config.ini
@@ -88,11 +92,18 @@ services:
       nofile:
         soft: 65536
         hard: 65536
+    pids_limit: 16384
+    stop_grace_period: 25s
+    sysctls:
+      net.core.somaxconn: 65535
+      net.ipv4.tcp_max_syn_backlog: 65535
+      net.core.netdev_max_backlog: 65535
     deploy:
       resources:
         limits:
           memory: 1G
           cpus: '2.0'
+          pids: 16384
         reservations:
           memory: 256M
           cpus: '0.5'
@@ -133,6 +144,10 @@ services:
         max-file: "3"
     security_opt:
       - no-new-privileges:true
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     read_only: true
     tmpfs:
       - /var/cache/nginx:noexec,nosuid,size=100m

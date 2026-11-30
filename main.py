@@ -30,8 +30,6 @@ from src import config
 from src import logger
 from src import forwarder
 from src.database import DatabaseManager
-from src.web import create_web_manager
-from src.ntrip import NTRIPCaster
 from src.connection import get_connection_manager
 
 def setup_logging():
@@ -135,7 +133,8 @@ def check_environment():
     
     ports_ok = True
     ports_ok &= check_port(config.NTRIP_PORT, "NTRIP")
-    ports_ok &= check_port(config.WEB_PORT, "Web")
+    if getattr(config, 'WEB_ENABLED', True):
+        ports_ok &= check_port(config.WEB_PORT, "Web")
     
     if not ports_ok:
         logger.error("端口检查失败，请检查端口占用情况")
@@ -156,8 +155,9 @@ class ServiceManager:
         self.start_time = None
         self.stats_thread = None
         self.stats_interval = 10  # 统计打印间隔（秒）
+        self.network_stats_interval = 30
         self.last_network_stats = None
-        self.print_stats = False  # 控制是否在控制台打印统计信息
+        self._next_network_stats_at = 0.0
         self.system_stats_cache = {}  # 缓存系统统计数据供Web API使用
 
         # psutil.cpu_percent(interval=None) 首次调用恒为 0，这里先打一次底，
@@ -172,6 +172,18 @@ class ServiceManager:
         try:
             self.start_time = time.time()
             logger.log_system_event(f'启动2RTK NTRIP Caster v{config.VERSION}')
+
+            # 0. 跨进程状态门面（S0：单进程 read-through，行为与改造前一致）。
+            #    必须是第一个初始化的组件：后面所有"挂载点在线 / 连接名额 /
+            #    订阅者计数"都经它判定，晚于 forwarder 初始化会让前几条
+            #    注册走进另一条路径。
+            from src import cluster_state
+            _cs = cluster_state.init_cluster_state()
+            _csd = _cs.describe()
+            logger.log_system_event(
+                f"集群状态后端 - {_csd['backend']} (shards={_csd['shards']}, "
+                f"requested={_csd['requested_shards']}, "
+                f"单进程连接上限={_csd['connection_limit']})")
             
             # 1. 初始化数据库
             self.db_manager = DatabaseManager()
@@ -194,7 +206,20 @@ class ServiceManager:
             self._start_web_interface()
             
             # 5. 启动NTRIP服务器（在单独线程中）
-            self.ntrip_caster = NTRIPCaster(self.db_manager)
+            # 数据面实现由 [io] mode 决定：thread（默认，等价旧行为）或 epoll。
+            from src.ntrip_reactor import create_ntrip_server
+            self.ntrip_caster = create_ntrip_server(self.db_manager)
+            _io_mode = getattr(self.ntrip_caster, 'io_mode', None) \
+                or getattr(config, 'IO_MODE', 'thread')
+            # 这行是压测与现场排障的唯一依据：日志里没有 io_mode=epoll，
+            # 就说明这轮跑的还是旧线程模型（Windows 无 epoll 时会静默回落）。
+            logger.log_system_event(
+                f'NTRIP 数据面已启动 - io_mode={_io_mode}, '
+                f'实现={type(self.ntrip_caster).__name__}')
+            if (getattr(config, 'IO_MODE_RAW', _io_mode) == 'epoll'
+                    and _io_mode != 'epoll'):
+                logger.log_warning(
+                    f'配置要求 epoll 但当前平台不支持，已回落 {_io_mode}')
             self.ntrip_thread = threading.Thread(target=self.ntrip_caster.start, daemon=True)
             self.ntrip_thread.start()
             time.sleep(1)  # 等待NTRIP服务器启动
@@ -202,9 +227,19 @@ class ServiceManager:
             # 6. 注册信号处理
             signal.signal(signal.SIGINT, self._signal_handler)
             signal.signal(signal.SIGTERM, self._signal_handler)
+            # 写路径诊断计数器（§9.5）：必须在主线程装——reactor 跑在 daemon
+            # 线程里，`signal.signal` 在非主线程直接抛 ValueError。
+            # 没配 `[io] stats_dump_path` 时是空操作。
+            try:
+                _dump_hook = getattr(self.ntrip_caster, '_install_dump_signal', None)
+                if _dump_hook is not None:
+                    _dump_hook()
+            except Exception as _exc:
+                logger.log_debug(f'写路径计数器钩子安装异常: {_exc}', 'main')
             
             self.running = True
-            logger.log_system_event(f'所有服务已启动 - NTRIP端口: {config.NTRIP_PORT}, Web端口: {config.WEB_PORT}')
+            _web_desc = f'Web端口: {config.WEB_PORT}' if getattr(config, 'WEB_ENABLED', True) else 'Web: 已关闭'
+            logger.log_system_event(f'所有服务已启动 - NTRIP端口: {config.NTRIP_PORT}, {_web_desc}')
             
             # 启动统计监控线程
             self._start_stats_monitor()
@@ -218,8 +253,14 @@ class ServiceManager:
             raise
     
     def _start_web_interface(self):
-        """启动Web管理界面"""
-        from src.web import set_server_instance
+        """启动Web管理界面（web.enabled=false 时整块跳过，不导入 Web 栈）"""
+        if not getattr(config, 'WEB_ENABLED', True):
+            self.web_manager = None
+            self.web_thread = None
+            logger.log_system_event('Web 管理界面已关闭（web.enabled=false），当前为纯数据面模式')
+            return
+
+        from src.web import create_web_manager, set_server_instance
         self.web_manager = create_web_manager(
             self.db_manager, 
             forwarder.get_forwarder(), 
@@ -236,7 +277,7 @@ class ServiceManager:
         self.web_thread.start()
         
         # 显示所有可访问的Web管理界面地址
-        web_urls = config.get_display_urls(config.WEB_PORT, "Web管理界面")
+        web_urls = config.get_display_urls(config.WEB_PORT)
         if len(web_urls) == 1:
             logger.log_info(f'Web管理界面已启动，管理地址: {web_urls[0]}')
         else:
@@ -269,16 +310,24 @@ class ServiceManager:
             cpu_percent = psutil.cpu_percent(interval=None)
             memory = psutil.virtual_memory()
             
-            # 获取网络统计
-            network_stats = psutil.net_io_counters()
-            network_bandwidth = self._calculate_network_bandwidth(network_stats)
+            # 网卡计数比 CPU/内存更贵，但 Web 只展示速率；10 秒刷新没有
+            # 额外信息量，因此每 30 秒采一次，中间沿用上一次速率。
+            now = time.monotonic()
+            if now >= self._next_network_stats_at:
+                network_stats = psutil.net_io_counters()
+                network_bandwidth = self._calculate_network_bandwidth(network_stats)
+                self._next_network_stats_at = now + self.network_stats_interval
+            else:
+                network_bandwidth = self.system_stats_cache.get('network_bandwidth', {})
             
             # 获取NTRIP服务器统计
             ntrip_stats = self.ntrip_caster.get_performance_stats() if self.ntrip_caster else {}
             
             # 获取连接管理器统计
             conn_manager = get_connection_manager()
-            conn_stats = conn_manager.get_statistics()
+            # 后台统计只要计数：不要逐连接明细（12k 条 = 12k 个 dict/次，
+            # 且建 dict 期间还持着 user_lock，会拖住建连与断开）
+            conn_stats = conn_manager.get_statistics(include_users=False)
             
             # 计算运行时间
             uptime = time.time() - self.start_time if self.start_time else 0
@@ -416,14 +465,6 @@ class ServiceManager:
         except Exception:
             return {}
     
-    def set_print_stats(self, enabled):
-        """设置是否在控制台打印统计信息"""
-        self.print_stats = enabled
-        if enabled:
-            logger.log_system_event('已启用控制台统计信息打印')
-        else:
-            logger.log_system_event('已禁用控制台统计信息打印')
-    
     def _calculate_network_bandwidth(self, current_stats):
         """计算网络带宽
 
@@ -474,6 +515,24 @@ class ServiceManager:
         else:
             return f"{minutes}分钟 {secs}秒"
 
+    def _stop_ntrip_server(self):
+        """停 NTRIP 数据面，并等 reactor 线程真正退出。
+
+        epoll 模式下 `stop()` 会触发"排空 wbuf → teardown"，必须 join
+        之后才能继续收尾，否则 forwarder 先被清掉会把在途数据掐断。
+        """
+        if not self.ntrip_caster:
+            return
+        try:
+            self.ntrip_caster.stop()
+        except Exception as e:
+            logger.log_error(f'停止NTRIP服务器时出错: {e}')
+            return
+        th = getattr(self, 'ntrip_thread', None)
+        if th is not None and th.is_alive():
+            grace = float(getattr(config, 'IO_SHUTDOWN_GRACE', 10) or 10)
+            th.join(timeout=grace + 5)
+
     def _main_loop(self):
         """主循环 - 监控服务状态"""
         while self.running:
@@ -494,7 +553,7 @@ class ServiceManager:
                 logger.log_error(f"主循环异常: {e}", exc_info=True)
                 break
     
-    def _signal_handler(self, signum, frame):
+    def _signal_handler(self, signum, _frame):
         """信号处理器
 
         第一次信号走优雅关闭；再收到一次说明关闭卡住了，直接强制退出，
@@ -526,22 +585,30 @@ class ServiceManager:
             # 关闭顺序很重要：先停外部 relay（避免上游线程往已关闭通道写数据），
             # 再停转发器（关掉所有客户端/源站 socket），
             # 再停 NTRIP（此时 worker 的 recv/send 才会立即返回），最后停 Web。
+            #
+            # **epoll 模式要反过来**：数据面只有一个 reactor，先停 forwarder
+            # 会通过 close 钩子把客户端全关掉，reactor 的"停机前把 wbuf 推完"
+            # 就没东西可推了——现场表现是重启瞬间末帧被截断。所以 epoll 下
+            # 先让 reactor 自己排空退出，再收尾 forwarder。
+            epoll_mode = getattr(config, 'IO_MODE', 'thread') == 'epoll'
             try:
                 from src import external_caster
                 external_caster.get_manager().stop()
             except Exception as e:
                 logger.log_error(f'停止外部 Caster 时出错: {e}')
 
-            try:
-                forwarder.stop_forwarder()
-            except Exception as e:
-                logger.log_error(f'停止数据转发器时出错: {e}')
-            
-            if self.ntrip_caster:
+            if epoll_mode:
+                self._stop_ntrip_server()
                 try:
-                    self.ntrip_caster.stop()
+                    forwarder.stop_forwarder()
                 except Exception as e:
-                    logger.log_error(f'停止NTRIP服务器时出错: {e}')
+                    logger.log_error(f'停止数据转发器时出错: {e}')
+            else:
+                try:
+                    forwarder.stop_forwarder()
+                except Exception as e:
+                    logger.log_error(f'停止数据转发器时出错: {e}')
+                self._stop_ntrip_server()
             
             # 停止Web管理器
             if self.web_manager:
@@ -577,7 +644,6 @@ def main():
     try:
         # 设置日志
         setup_logging()
-        main_logger = logger.get_logger('main')
         
         # 打印启动信息
         print_banner()

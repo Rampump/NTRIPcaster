@@ -1,5 +1,5 @@
 #!/bin/bash
-# NTRIP Caster Docker部署脚本 v2.3.8
+# NTRIP Caster Docker部署脚本 v2.4.0
 # 支持开发、测试、生产环境的完整部署解决方案
 
 set -euo pipefail
@@ -15,7 +15,7 @@ NC='\033[0m' # No Color
 
 # 配置变量
 IMAGE_NAME="ntripcaster"
-IMAGE_TAG="2.3.8"
+IMAGE_TAG="2.4.0"
 CONTAINER_NAME="ntrip-caster"
 NETWORK_NAME="ntrip-network"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,7 +62,7 @@ show_banner() {
     ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝  ╚═╝
 EOF
     echo -e "${NC}"
-    echo -e "${GREEN}    NTRIP Caster Docker 部署脚本 v2.3.8${NC}"
+    echo -e "${GREEN}    NTRIP Caster Docker 部署脚本 v2.4.0${NC}"
     echo -e "${BLUE}    环境: ${ENVIRONMENT} | 配置文件: ${COMPOSE_FILES}${NC}"
     echo
 }
@@ -249,11 +249,12 @@ create_nginx_config() {
     cat > nginx/nginx.conf << 'EOF'
 user nginx;
 worker_processes auto;
+worker_rlimit_nofile 65536;
 error_log /var/log/nginx/error.log warn;
 pid /var/run/nginx.pid;
 
 events {
-    worker_connections 1024;
+    worker_connections 65535;
     use epoll;
     multi_accept on;
 }
@@ -337,7 +338,7 @@ stream {
     server {
         listen 2101;
         proxy_pass ntrip_backend;
-        proxy_timeout 1s;
+        proxy_timeout 86400;
         proxy_responses 1;
         error_log /var/log/nginx/ntrip.log;
     }
@@ -491,7 +492,7 @@ view_status() {
 
 # 显示帮助信息
 show_help() {
-    echo "NTRIP Caster Docker部署脚本 v2.3.8"
+    echo "NTRIP Caster Docker部署脚本 v2.4.0"
     echo
     echo "用法: $0 [选项] [命令] [参数]"
     echo

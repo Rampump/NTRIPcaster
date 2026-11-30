@@ -4,14 +4,13 @@ import sqlite3
 import hashlib
 import hmac
 import secrets
-import logging
 import threading
 import time
 from contextlib import contextmanager
 from threading import Lock
 from . import config
 from . import logger
-from .logger import log_debug, log_info, log_warning, log_error, log_critical, log_database_operation, log_authentication
+from .logger import log_info, log_warning, log_error, log_database_operation, log_authentication
 
 db_lock = Lock()
 
@@ -157,17 +156,6 @@ class _ConnectionPool:
             # 双重归还：只记录，不影响功能
             log_warning("SQLite 连接池归还次数异常（重复 release）")
 
-    def close_all(self):
-        with self._lock:
-            for conn in self._free:
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
-            self._free.clear()
-            self._path = None
-
-
 _pool = _ConnectionPool()
 
 
@@ -197,10 +185,6 @@ def _connect():
     finally:
         _pool.release(conn)
 
-
-def close_pool():
-    """关闭池内所有空闲连接（测试/退出时用）"""
-    _pool.close_all()
 
 # 哨兵值：表示"本次更新不改变用户的挂载点绑定关系"。
 # 之前用魔法字符串 'keep_current' 判断，调用方传 None 时会被当成"解绑"写入 NULL，
@@ -471,12 +455,6 @@ def get_external_caster(source_id):
     return _row_to_dict(row, fields)
 
 
-def get_external_caster_by_name(name):
-    with db_lock, _connect() as conn:
-        row = conn.execute("SELECT id FROM external_casters WHERE name = ?", (name,)).fetchone()
-    return row[0] if row else None
-
-
 def create_external_caster(data):
     """新增外部源；data 至少含 name/host/port。返回 (True, id) 或 (False, errmsg)"""
     now = time.time()
@@ -576,7 +554,7 @@ def update_external_fetch_state(source_id, fail_count, next_fetch_at,
                 (fail_count, next_fetch_at, demand_refresh_at, time.time(), source_id))
 
 
-def replace_external_mounts(source_id, rows, source_priority=20):
+def replace_external_mounts(source_id, rows):
     """整表替换某源的 STR 缓存。
 
     rows: [(mount, str_line, lat, lon), ...]
@@ -619,12 +597,6 @@ def get_external_mount(mount):
     with db_lock, _connect() as conn:
         row = conn.execute(sql, (mount,)).fetchone()
     return _row_to_dict(row, fields)
-
-
-def delete_external_mount(mount):
-    """按需刷新确认上游已删除该挂载点：删掉所有源的该行"""
-    with db_lock, _connect() as conn:
-        conn.execute("DELETE FROM external_mounts WHERE mount = ?", (mount,))
 
 
 def is_external_mount(mount):
@@ -1228,14 +1200,6 @@ class DatabaseManager:
         """获取所有用户"""
         return get_all_users()
     
-    def get_user_password(self, username):
-        """获取用户密码（仅用于内部校验流程，切勿返回给前端）"""
-        with _connect() as conn:
-            c = conn.cursor()
-            c.execute("SELECT password FROM users WHERE username = ?", (username,))
-            result = c.fetchone()
-            return result[0] if result else None
-    
     def check_mount_exists_in_db(self, mount):
         """检查挂载点是否存在（本地 mounts 或外部 external_mounts）
 
@@ -1298,23 +1262,6 @@ class DatabaseManager:
     def add_mount(self, mount, password=None, user_id=None):
         """添加挂载点"""
         return add_mount(mount, password, user_id)
-    
-    def update_mount_password(self, mount, new_password):
-        """更新挂载点密码"""
-        with db_lock:
-            conn = _acquire()
-            c = conn.cursor()
-            try:
-                c.execute("UPDATE mounts SET password = ? WHERE mount = ?", (hash_password(new_password), mount))
-                if c.rowcount > 0:
-                    conn.commit()
-                    return True, "挂载点密码更新成功"
-                else:
-                    return False, "挂载点不存在"
-            except Exception as e:
-                return False, f"更新挂载点密码失败: {str(e)}"
-            finally:
-                _release(conn)
     
     def update_user(self, user_id, username, password):
         """更新用户信息"""

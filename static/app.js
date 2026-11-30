@@ -5,10 +5,13 @@ const socket = io({
     reconnection: true,
     reconnectionDelay: 1000,
     reconnectionDelayMax: 5000,
-    maxReconnectionAttempts: 5
+    reconnectionAttempts: 5
 });
 let currentPage = 'dashboard';
 let connectionStatus = 'connecting';
+const DASHBOARD_EXTERNAL_PREVIEW_LIMIT = 100;
+const STR_RENDER_LIMIT = 200;
+let strSearchQuery = '';
 
 // 运行模式（由服务端模板直接注入，首帧就确定，不会闪出写入口）
 //   IS_AUTHED  : 是否已登录后台
@@ -70,7 +73,7 @@ socket.on('disconnect', function(reason) {
     updateConnectionStatus();
 });
 
-socket.on('reconnect', function(attemptNumber) {
+socket.io.on('reconnect', function(attemptNumber) {
     connectionStatus = 'connected';
     // console.log('WebSocket reconnection successful, attempt number:', attemptNumber);
     updateConnectionStatus();
@@ -82,13 +85,13 @@ socket.on('reconnect', function(attemptNumber) {
     }
 });
 
-socket.on('reconnect_attempt', function(attemptNumber) {
+socket.io.on('reconnect_attempt', function(attemptNumber) {
     connectionStatus = 'reconnecting';
     // console.log('WebSocket reconnection attempt:', attemptNumber);
     updateConnectionStatus();
 });
 
-socket.on('reconnect_failed', function() {
+socket.io.on('reconnect_failed', function() {
     connectionStatus = 'failed';
     // console.log('WebSocket reconnection failed');
     updateConnectionStatus();
@@ -178,33 +181,6 @@ function performNavigation(page) {
     }
 
     loadPageContent(page);
-}
-
-// Check login status (for protected pages)
-async function checkLoginStatusForProtectedPage() {
-    try {
-        const response = await fetch('/api/users');
-        return response.status !== 401;
-    } catch (error) {
-        // console.error('Failed to check login status:', error);
-        return false;
-    }
-}
-
-// Check login status (original function, maintain compatibility)
-async function checkLoginStatus() {
-    try {
-        const response = await fetch('/api/users');
-        if (response.status === 401) {
-            showAlert(t('err.loginExpired'), 'warning');
-            window.location.href = '/login';
-            return false;
-        }
-        return true;
-    } catch (error) {
-        // console.error('Failed to check login status:', error);
-        return false;
-    }
 }
 
 // Handle API response
@@ -777,8 +753,6 @@ function displayStationInfo(stationData) {
 // Map related variables
 let currentMap = null;
 let mapType = 'amap'; // 'amap' or 'osm'
-let stationMarker = null;
-let coverageCircles = [];
 
 // Initialize map
 function initializeMap() {
@@ -1959,6 +1933,21 @@ function getMonitorContent() {
             <h3><i class="fas fa-satellite-dish"></i> ${L('monitor.title')}</h3>
             <p class="page-subtitle">${L('monitor.subtitle')}</p>
         </div>
+        <div class="list-toolbar">
+            <div class="list-search">
+                <i class="fas fa-search search-icon" aria-hidden="true"></i>
+                <input type="text" id="str-search-input"
+                       placeholder="${L('common.searchPlaceholder')}"
+                       value="${escapeHtml(strSearchQuery)}"
+                       autocomplete="off" maxlength="50"
+                       oninput="setSTRSearch(this.value)">
+                <button type="button" class="search-clear ${strSearchQuery ? '' : 'hidden'}"
+                        id="str-search-clear" aria-label="${L('common.searchClear')}"
+                        onclick="setSTRSearch('')">
+                    <i class="fas fa-times" aria-hidden="true"></i>
+                </button>
+            </div>
+        </div>
         
         <div class="monitor-dashboard">
             <!-- 主要内容区域 -->
@@ -2817,7 +2806,6 @@ function updateMountDetails(mounts, users) {
         return;
     }
 
-    const sep = (typeof getLang === 'function' && getLang() === 'zh') ? '、' : ', ';
     const groups = { local: [], external: [] };
     list.forEach(mount => {
         // 新后端显式给 source_type；老后端用 status=external 兜底判定
@@ -2825,6 +2813,37 @@ function updateMountDetails(mounts, users) {
         groups[source === 'external' ? 'external' : 'local'].push(mount);
     });
 
+    // 外部 STR 可能上千个；总览只展示正在传输/数据量较大的前 100 个。
+    // 完整列表在实时数据页，通过搜索查找。
+    groups.external.sort((a, b) => {
+        const activity = (b.data_count || 0) - (a.data_count || 0);
+        if (activity) return activity;
+        return String(a.mount_name || a.mount || '')
+            .localeCompare(String(b.mount_name || b.mount || ''));
+    });
+    const visibleGroups = {
+        local: groups.local,
+        external: groups.external.slice(0, DASHBOARD_EXTERNAL_PREVIEW_LIMIT)
+    };
+    const signatureItem = mount => ({
+        n: mount.mount_name || mount.mount || '',
+        u: mount.user_count || 0,
+        d: mount.data_count || 0,
+        b: mount.total_bytes || 0,
+        r: mount.data_rate || 0,
+        t: mount.uptime || 0,
+        s: mount.status || ''
+    });
+    const renderSignature = JSON.stringify({
+        local: visibleGroups.local.map(signatureItem),
+        external: visibleGroups.external.map(signatureItem),
+        localTotal: groups.local.length,
+        externalTotal: groups.external.length
+    });
+    if (container.dataset.renderSignature === renderSignature) return;
+    container.dataset.renderSignature = renderSignature;
+
+    const sep = (typeof getLang === 'function' && getLang() === 'zh') ? '、' : ', ';
     const mountRow = mount => {
         const mountName = mount.mount_name || mount.mount || t('common.unknown');
         const userCount = mount.user_count || 0;
@@ -2854,18 +2873,24 @@ function updateMountDetails(mounts, users) {
     };
 
     const groupHtml = (type, titleKey, emptyKey) => {
-        const items = groups[type];
+        const items = visibleGroups[type];
+        const total = groups[type].length;
         const body = items.length
             ? items.map(mountRow).join('')
             : `<div class="mount-empty">${escapeHtml(t(emptyKey))}</div>`;
+        const preview = type === 'external' && total > items.length
+            ? `<div class="mount-empty">${escapeHtml(t('dash.externalPreview', {
+                shown: items.length, total
+            }))}</div>`
+            : '';
         return `
             <section class="mount-group mount-group-${type}">
                 <h5 class="mount-group-title">
                     <i class="fas ${type === 'external' ? 'fa-cloud' : 'fa-server'}"></i>
                     ${escapeHtml(t(titleKey))}
-                    <span class="mount-group-count">${items.length}</span>
+                    <span class="mount-group-count">${total}</span>
                 </h5>
-                <div class="mount-group-body">${body}</div>
+                <div class="mount-group-body">${body}${preview}</div>
             </section>
         `;
     };
@@ -2940,7 +2965,9 @@ function updateMonitorData() {
         const strDataElement = document.getElementById('str-data');
         if (!strDataElement) return;
 
-        if (Object.keys(window.strData).length === 0) {
+        if (Object.keys(window.strData).length === 0 &&
+                Object.keys(window.strDataLocal || {}).length === 0 &&
+                Object.keys(window.strDataExternal || {}).length === 0) {
             strDataElement.innerHTML = `<div class="empty-state"><i class="fas fa-table"></i><p>${escapeHtml(t('monitor.strEmpty'))}</p></div>`;
             return;
         }
@@ -2951,8 +2978,35 @@ function updateMonitorData() {
         const grouped = hasSplit
             ? { local: localData, external: externalData }
             : { local: window.strData, external: {} };
+        const entries = [
+            ...Object.entries(grouped.local).map(([mount, str]) => ({
+                type: 'local', mount, str
+            })),
+            ...Object.entries(grouped.external).map(([mount, str]) => ({
+                type: 'external', mount, str
+            }))
+        ];
+        const query = strSearchQuery.trim().toLowerCase();
+        const filtered = query
+            ? entries.filter(item =>
+                item.mount.toLowerCase().includes(query) ||
+                String(item.str || '').toLowerCase().includes(query))
+            : entries;
+        if (filtered.length === 0) {
+            strDataElement.innerHTML = `<div class="empty-state"><i class="fas fa-search"></i><p>${escapeHtml(t('monitor.strNoMatch'))}</p></div>`;
+            return;
+        }
+        const visible = filtered.slice(0, STR_RENDER_LIMIT);
+        const visibleByType = {
+            local: visible.filter(item => item.type === 'local'),
+            external: visible.filter(item => item.type === 'external')
+        };
+        const totalByType = {
+            local: filtered.filter(item => item.type === 'local').length,
+            external: filtered.filter(item => item.type === 'external').length
+        };
 
-        const strRow = ([mountName, strContent]) => `
+        const strRow = ({mount: mountName, str: strContent}) => `
             <div class="str-row" data-mount="${escapeHtml(mountName)}" title="${escapeHtml(t('monitor.rowClickHint', { name: mountName }))}">
                 <button class="str-info-btn" data-mount="${escapeHtml(mountName)}">${escapeHtml(mountName)}</button>
                 <div class="str-content-wrapper">
@@ -2962,7 +3016,8 @@ function updateMonitorData() {
         `;
 
         const strGroup = (type, titleKey, emptyKey) => {
-            const rows = Object.entries(grouped[type] || {});
+            const rows = visibleByType[type];
+            const total = totalByType[type];
             const body = rows.length
                 ? rows.map(strRow).join('')
                 : `<div class="str-empty">${escapeHtml(t(emptyKey))}</div>`;
@@ -2971,7 +3026,7 @@ function updateMonitorData() {
                     <h5 class="str-group-title">
                         <i class="fas ${type === 'external' ? 'fa-cloud' : 'fa-server'}"></i>
                         ${escapeHtml(t(titleKey))}
-                        <span class="str-group-count">${rows.length}</span>
+                        <span class="str-group-count">${total}</span>
                     </h5>
                     <div class="str-group-body">${body}</div>
                 </section>
@@ -2980,23 +3035,24 @@ function updateMonitorData() {
 
         strDataElement.innerHTML =
             strGroup('local', 'monitor.strLocal', 'monitor.strLocalEmpty') +
-            strGroup('external', 'monitor.strExternal', 'monitor.strExternalEmpty');
+            strGroup('external', 'monitor.strExternal', 'monitor.strExternalEmpty') +
+            (filtered.length > visible.length
+                ? `<div class="empty-state"><i class="fas fa-filter"></i><p>${escapeHtml(t('monitor.strPreview', {
+                    shown: visible.length, total: filtered.length
+                }))}</p></div>`
+                : '');
 
         addInfoButtonsToSTRItems();
     }
 }
 
-
-function refreshSTRData() {
-    const strContainer = document.getElementById('str-data');
-    if (strContainer) {
-        strContainer.innerHTML = `<p class="loading-text"><i class="fas fa-spinner fa-spin"></i> ${escapeHtml(t('monitor.strRefreshing'))}</p>`;
-    }
-    
-    
-    if (socket && socket.connected) {
-        socket.emit('request_str_data');
-    }
+function setSTRSearch(value) {
+    strSearchQuery = String(value || '');
+    const input = document.getElementById('str-search-input');
+    if (input && input.value !== strSearchQuery) input.value = strSearchQuery;
+    const clear = document.getElementById('str-search-clear');
+    if (clear) clear.classList.toggle('hidden', !strSearchQuery);
+    updateMonitorData();
 }
 
 

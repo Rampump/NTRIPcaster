@@ -1,6 +1,6 @@
 # NTRIP Caster Linux System Installation Tutorial
 
-This tutorial will guide you through installing and deploying NTRIP Caster v2.3.8 directly on Linux systems, supporting mainstream distributions like Debian, Ubuntu, CentOS, RHEL, and more.
+This tutorial will guide you through installing and deploying NTRIP Caster v2.4.0 directly on Linux systems, supporting mainstream distributions like Debian, Ubuntu, CentOS, RHEL, and more.
 
 ## Table of Contents
 - [System Requirements](#system-requirements)
@@ -193,7 +193,7 @@ sudo nano /etc/2rtk/config.ini
 ```ini
 [app]
 name = 2RTK Ntrip Caster
-version = 2.3.8
+version = 2.4.0
 description = Ntrip Caster
 author = 2rtk
 contact = i@jia.im
@@ -201,7 +201,7 @@ website = https://2rtk.com
 
 [network]
 host = 0.0.0.0
-max_connections = 5000
+max_connections = 20000
 
 [ntrip]
 port = 2101
@@ -232,6 +232,48 @@ session_timeout = 3600
 # Demo mode: set true when opening the instance to testers — additions only,
 # edits/deletes/password change/restart are rejected with 403
 demo_mode = false
+```
+
+#### Two settings worth deciding before you start
+
+`config.ini.example` documents every key inline; these two affect security and capacity directly.
+
+**① `[ntrip] auth_mode` — who may pull data**
+
+| Value | Meaning | Use when |
+| --- | --- | --- |
+| `full` (default) | Username/password checked on both upload and download | Billing or per-user access control |
+| `upload_only` | Only source uploads are authenticated; downloads are not | Private network / open public differential service |
+
+> ⚠️ With `upload_only`, anyone who can reach port 2101 can pull every mount point.
+> Mount existence, offline detection, rate limits, accounting and kicking are unchanged —
+> only the password check is skipped. `max_connections_per_user` has no effect in this
+> mode (all anonymous connections share one placeholder name); use
+> `[network] max_connections_per_ip` to cap concurrency instead.
+
+**② `[io] mode` — which data plane implementation runs**
+
+```ini
+[io]
+mode = epoll         # thread | epoll | auto
+socket_rcvbuf = 16384
+socket_sndbuf = 16384
+```
+
+| Value | Notes |
+| --- | --- |
+| `thread` | Rollback mode. One thread per connection, works everywhere |
+| `epoll` | Linux only. Single reactor; far lower memory/CPU at 10k+ connections |
+| `auto` | `epoll` on Linux, `thread` elsewhere |
+
+Takes effect after a restart; the `NTRIP_IO_MODE` environment variable overrides it.
+For the gray-release procedure, metrics to watch and rollback steps see
+**`docs/ROLLBACK.md`**; measured capacity is in `MEMORY-BUDGET.md`. The only proof that
+it actually took effect is the startup log line:
+
+```bash
+grep -h "io_mode=" /var/log/2rtk/*.log | tail -1
+# ... NTRIP 数据面已启动 - io_mode=epoll, 实现=EpollNTRIPCaster
 ```
 
 ### 5. Generate Keys and Initialize Database
@@ -580,9 +622,12 @@ EOF
 # Optimize network parameters
 sudo tee -a /etc/sysctl.conf > /dev/null <<EOF
 # NTRIP Caster network optimization
-net.core.somaxconn = 1024
-net.core.netdev_max_backlog = 5000
-net.ipv4.tcp_max_syn_backlog = 1024
+# somaxconn / syn_backlog MUST be >= [io] listen_backlog, otherwise listen()
+# is silently clamped by the kernel. Symptom: CPU and memory look fine, yet
+# only half of the clients survive a connect storm (the rest have their SYN dropped).
+net.core.somaxconn = 32768
+net.ipv4.tcp_max_syn_backlog = 32768
+net.core.netdev_max_backlog = 65535
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_intvl = 60
 net.ipv4.tcp_keepalive_probes = 3
@@ -590,7 +635,17 @@ EOF
 
 # Apply system parameters
 sudo sysctl -p
+
+# Verify all three actually took effect (missing any one drops SYN under load)
+sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog
+grep listen_backlog /etc/2rtk/config.ini
+ss -ltn 'sport = :2101'      # the Send-Q column must equal listen_backlog
 ```
+
+> How the three relate: `listen(backlog)` is clamped to **min(backlog, somaxconn)**
+> by the kernel; `tcp_max_syn_backlog` governs the **half-open (SYN) queue**, so
+> leaving it small means SYN drops happen before the accept queue is even reached.
+> Measured results on the `.20` box: `TARGET-20-EPOLL-STRESS-REPORT.md` §9.
 
 ### 2. Application Optimization
 
@@ -913,7 +968,7 @@ If you encounter issues during installation or usage:
 
 ---
 
-**Version**: NTRIP Caster v2.3.8  
+**Version**: NTRIP Caster v2.4.0
 **Updated**: December 2024  
 **Author**: 2RTK Team  
 **License**: Apache 2.0

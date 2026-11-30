@@ -2,19 +2,18 @@
 # -*- coding: utf-8 -*-
 
 import time
-import json
 import socket
 import secrets
 import threading
-from threading import Lock, RLock, Thread
+from threading import Lock, RLock
 from collections import defaultdict, deque
 from datetime import datetime
-from typing import Dict, List, Optional, Any
-from dataclasses import dataclass, field, asdict
+from typing import Dict, Optional, Any
+from dataclasses import dataclass, field
 
 from . import config
-from . import logger
-from .logger import log_system_event, log_error, log_warning, log_info, log_debug
+from .logger import (log_error, log_warning, log_info, log_debug,
+                     log_client_event)
 from .rtcm2_manager import parser_manager as rtcm_manager  # 导入RTCM2解析管理器
 
 @dataclass
@@ -111,10 +110,30 @@ class ConnectionManager:
         self.online_mounts: Dict[str, MountInfo] = {}
         # 在线用户表: {user_id: [connection_info, ...]}
         self.online_users = defaultdict(list)
+        # connection_id → 同一条记录对象的索引（只读快查用，不持有事实）
+        #
+        # 为什么必须有：`update_user_activity` 由发送侧按连接 1Hz 调用，
+        # 原来是"线性扫 online_users[username]"。upload_only 模式下所有匿名
+        # 客户端共用一个占位用户名，于是 N 条连接 × N 次扫描 = O(N²)，
+        # 12k 连接就是每秒上亿次比较，纯 CPU 空转。
+        # 事实仍以 online_users 为准：这里只做快查，未命中就回退扫描。
+        self._conn_index = {}
+        # connection_id → 在 online_users[username] 列表里的下标（删除用）
+        #
+        # `_remove_one` 原来在这里 `for i, conn in enumerate(conns)` 逐个比
+        # connection_id 字符串。upload_only 下所有订阅共用一个占位用户名，
+        # 12,000 条连接一起断开就是 7,200 万次字符串比较 —— 实测 3,000 条
+        # 要烧 7.5 秒单核，期间 reactor 停摆、源站被饿断。
+        # 有了下标就能 swap-remove：把尾元素挪到被删位置再 pop，O(1)。
+        # 顺序对任何消费方都无意义（全是"遍历 + 计数"）。
+        self._conn_pos = {}
         # 用户连接计数: {username: count}
         self.user_connection_count = defaultdict(int)
         # 挂载点计数: {mount_name: count}
         self.mount_connection_count = defaultdict(int)
+        # 单 IP 连接计数: {ip: count}（仅 auth_mode=upload_only 且配置了
+        # MAX_CONNECTIONS_PER_IP 时使用；full 模式下恒为空，不产生额外开销）
+        self.ip_connection_count = defaultdict(int)
         # 统计信息
         self.total_connections = 0
         self.rejected_connections = 0
@@ -122,6 +141,8 @@ class ConnectionManager:
         
         self.mount_lock = RLock()
         self.user_lock = RLock()
+        # 僵尸清理的最小间隔游标（见 cleanup_zombie_connections）
+        self._last_zombie_sweep = 0.0
         
         
     def print_active_connections(self):
@@ -156,14 +177,22 @@ class ConnectionManager:
         """
         self.print_active_connections()
     
-    def cleanup_zombie_connections(self):
+    def cleanup_zombie_connections(self, min_interval=1.0):
         """清理僵尸连接（纯应用层判定）
 
         原实现在每个源站连接到来时 fork 一次 `netstat -an`，且硬编码端口 2101：
         一旦改了 NTRIP 端口，established_ips 恒为空，会把所有在线挂载点误判为
         "僵尸"并强杀（每次源站重连都会踢掉全部在线挂载点）。
         这里改为基于应用层空闲时间的判定，不再依赖系统命令，也不再有端口硬编码。
+
+        `min_interval`：最小执行间隔（秒）。源站重连风暴（几十个挂载点同时
+        掉线重连）时，每次接入都扫一遍 online_mounts 是纯重复劳动，1 秒一次
+        足够——空闲判定本来就是分钟级的。
         """
+        now = time.time()
+        if min_interval and (now - self._last_zombie_sweep) < min_interval:
+            return
+        self._last_zombie_sweep = now
         try:
             timeout = getattr(config, 'MOUNT_TIMEOUT', 1800)
             with self.mount_lock:
@@ -181,16 +210,30 @@ class ConnectionManager:
         except Exception as e:
             log_error(f"清理僵尸连接时发生异常: {e}", exc_info=True)
     
-    def add_mount_connection(self, mount_name, ip_address, user_agent="", protocol_version="1.0", client_socket=None):
-        """添加挂载点连接上传端"""
+    def add_mount_connection(self, mount_name, ip_address, user_agent="", protocol_version="1.0",
+                             client_socket=None, replace_existing=False):
+        """添加挂载点连接上传端
+
+        `replace_existing=True` 表示调用方**已经在 reactor 里真正回收了旧会话**
+        （同 IP 重连的接管路径，见 `SourceRegistrar._take_over`）。此时只替换
+        在线记录，**不能 `_drop_mount_subscribers`**：下游订阅的还是同一条流，
+        踢掉它们等于让全部接收机失锁重收敛——实测一次同 IP 重连会踢掉
+        600+ 个订阅，然后它们重连时撞上"挂载点暂时不在线"变成 404。
+        """
         with self.mount_lock:
             if mount_name in self.online_mounts:
                 log_debug(f"挂载点 {mount_name} 仍在线程表中，可能是相同IP重复连接的清理过程")
                
                 del self.online_mounts[mount_name]
-                # 重连场景：旧的下游订阅连接必须一并清理，否则 user_count 错位
-                self._drop_mount_subscribers(mount_name)
-            
+                if not replace_existing:
+                    # 重连场景：旧的下游订阅连接必须一并清理，否则 user_count 错位
+                    self._drop_mount_subscribers(mount_name)
+                else:
+                    log_info(
+                        f"挂载点 {mount_name} 同 IP 重连：保留 "
+                        f"{self.mount_connection_count.get(mount_name, 0)} 条下游订阅，"
+                        f"切换源站记录")
+
             log_debug(f"开始创建挂载点连接 - 名称: {mount_name}, IP: {ip_address}, User-Agent: {user_agent}, 协议版本: {protocol_version}")
             
             # 创建挂载点信息
@@ -218,17 +261,45 @@ class ConnectionManager:
         log_debug(f"挂载点 {mount_name} 连接成功，初始状态: {mount_info.status}, 连接时间: {mount_info.connect_datetime}")
         
         self.print_active_connections()
-        
+
+        # 挂载点上线通知。放在这里而不是 registrar：登记入口不止一个
+        # （源站注册、Web 手工添加、外部 relay），只有"事实真的变了"的这一处
+        # 发通知才不会漏。S0 是空实现；S1 用它写共享表 + 广播 MOUNT_ON。
+        # 通知失败只影响跨进程可见性，绝不能影响接入本身。
+        try:
+            from . import cluster_state
+            cluster_state.get_cluster_state().on_mount_online(mount_name, ip_address)
+        except Exception as exc:
+            log_error(f"挂载点上线通知失败 {mount_name}: {exc}", exc_info=True)
+
         return True, "Mount point connected successfully"
     
-    def remove_mount_connection(self, mount_name, reason="主动断开"):
-        """移除挂载点连接（上传端断开）"""
+    def remove_mount_connection(self, mount_name, reason="主动断开", owner=None):
+        """移除挂载点连接（上传端断开）
+
+        `owner`：调用方持有的 socket 对象。**按对象身份校验**，与缓冲区的
+        "1.5s 延迟清理"同一个道理——同 IP 重连时旧会话的清理逻辑会晚于新
+        会话执行，若只按名字删，它会把刚上线的新记录（和它的订阅）一起摘掉。
+        现场表现：源站重连后管理页显示离线、订阅端全变 404。
+        """
         with self.mount_lock:
+            removed = False
             if mount_name in self.online_mounts:
                 mount_info = self.online_mounts[mount_name]
-                
+
+                if owner is not None:
+                    current = mount_info.client_socket
+                    if current is not None and current is not owner:
+                        log_debug(
+                            f"挂载点 {mount_name} 已被新连接接管，跳过本次下线清理"
+                            f"（reason={reason}）")
+                        return False
+
                 # 强制关闭socket
-                if mount_info.client_socket:
+                # epoll 模式下 fd 归 reactor 唯一所有：这里 close 会绕过 selector，
+                # 留下悬空的 fd 编号（被新连接复用时会误注销/误登记）。
+                # reactor 自己在回收会话时关闭，本函数只负责摘除记账。
+                if mount_info.client_socket and getattr(config, 'IO_MODE', 'thread') != 'epoll':
                     try:
                         mount_info.client_socket.close()
                         log_info(f"已强制关闭挂载点 {mount_name} 的socket连接")
@@ -262,11 +333,23 @@ class ConnectionManager:
                 log_info(f"挂载点 {mount_name} 已下线，连接时长: {mount_info.uptime:.1f}秒，原因: {actual_reason}")
                 log_debug(f"挂载点 {mount_name} 移除完成，剩余在线挂载点数量: {len(self.online_mounts)}")
                 self.print_active_connections()
-                
-                return True
+
+                removed = True
             else:
                 log_debug(f"尝试移除不存在的挂载点: {mount_name}")
-                return False
+
+        if not removed:
+            return False
+
+        # 挂载点下线通知必须在 mount_lock **之外**发：S1 的实现要写共享表 +
+        # 广播 MOUNT_OFF，持着 mount_lock 去拿进程间锁会把整条鉴权路径堵住。
+        # 失败只影响跨进程可见性，不影响本进程的下线语义。
+        try:
+            from . import cluster_state
+            cluster_state.get_cluster_state().on_mount_offline(mount_name, reason)
+        except Exception as exc:
+            log_error(f"挂载点下线通知失败 {mount_name}: {exc}", exc_info=True)
+        return True
     
     def _drop_mount_subscribers(self, mount_name):
         """断开并清理所有订阅指定挂载点的下游连接。
@@ -322,7 +405,7 @@ class ConnectionManager:
         else:
             mount_info.data_rate = float(data_size)
 
-    def _update_message_statistics(self, mount_name: str, parsed_messages, data_size: int) -> bool:
+    def _update_message_statistics(self, mount_name: str, data_size: int) -> bool:
         """更新挂载点基本统计信息"""
         current_time = time.time()
 
@@ -341,7 +424,7 @@ class ConnectionManager:
         if mount_name not in self.online_mounts:
             return False
         
-        return self._update_message_statistics(mount_name, None, data_size)
+        return self._update_message_statistics(mount_name, data_size)
     
     def get_mount_str_data(self, mount_name: str) -> Optional[str]:
         """获取挂载点的STR表数据（本地优先，外部缓存兜底）"""
@@ -540,35 +623,77 @@ class ConnectionManager:
                         f"(connection_id={connection_id}, 原因: {reason})")
             return False
 
-        for i, conn in enumerate(conns):
-            if conn['connection_id'] == connection_id:
-                mount = conn['mount_name']
-                conn['closed'] = True
-                del conns[i]
-                # 写路径主动维护缓存：不更新的话 _verify_counts 每次都要"纠正"，
-                # 日志里会刷满假的漂移告警，真的漂移反而被淹没。
-                if conns:
-                    self.user_connection_count[username] = len(conns)
-                else:
-                    self.online_users.pop(username, None)
-                    self.user_connection_count[username] = 0
-                left = self.mount_connection_count.get(mount, 0) - 1
-                self.mount_connection_count[mount] = max(0, left)
-                log_info(f"用户 {username} 已从挂载点 {mount} 断开 ({reason})")
-                return True
+        idx = self._conn_pos.pop(connection_id, None)
+        rec = self._conn_index.get(connection_id)
+        if idx is not None and 0 <= idx < len(conns) and conns[idx] is rec:
+            # O(1)：尾元素换到被删位置，再 pop 尾部（顺序对消费方无意义）
+            last = conns.pop()
+            if last is not rec:
+                conns[idx] = last
+                self._conn_pos[last['connection_id']] = idx
+            conn = rec
+        else:
+            # 索引缺失（记录由外部路径塞进来 / 索引被清过）：退回线性扫描。
+            # 正确性优先——不能让"索引没有"变成"删不掉"，否则计数只升不降。
+            for i, conn in enumerate(conns):
+                if conn['connection_id'] == connection_id:
+                    del conns[i]
+                    break
+            else:
+                log_warning(
+                    f"移除连接未命中: 用户 {username} connection_id={connection_id} "
+                    f"不存在 (原因: {reason}, 该用户当前有 {len(conns)} 条记录: "
+                    f"{[c['connection_id'][-6:] for c in conns]})")
+                return False
 
-        log_warning(
-            f"移除连接未命中: 用户 {username} connection_id={connection_id} 不存在 "
-            f"(原因: {reason}, 该用户当前有 {len(conns)} 条记录: "
-            f"{[c['connection_id'][-6:] for c in conns]})"
-        )
-        return False
+        mount = conn['mount_name']
+        conn['closed'] = True
+        self._conn_index.pop(connection_id, None)
+        # 写路径主动维护缓存：不更新的话 _verify_counts 每次都要"纠正"，
+        # 日志里会刷满假的漂移告警，真的漂移反而被淹没。
+        if conns:
+            self.user_connection_count[username] = len(conns)
+        else:
+            self.online_users.pop(username, None)
+            self.user_connection_count[username] = 0
+        left = self.mount_connection_count.get(mount, 0) - 1
+        self.mount_connection_count[mount] = max(0, left)
+        ip = conn.get('ip_address')
+        if ip:
+            left_ip = self.ip_connection_count.get(ip, 0) - 1
+            if left_ip > 0:
+                self.ip_connection_count[ip] = left_ip
+            else:
+                self.ip_connection_count.pop(ip, None)
+        log_client_event(
+            ('client_disconnect', mount),
+            f"用户 {username} 已从挂载点 {mount} 断开 ({reason})")
+        return True
 
-    def _verify_counts(self, where=""):
+    # 对账节流：O(N) 全量遍历不能挂在每次写操作上。
+    # 5,000 连接建连（250/s）时 reserve 每次扫 5,000 条、断开时 remove 每次再扫
+    # 5,000 条 —— 合计 2,500 万次字典/列表访问，且全程持 user_lock 让 4 个认证
+    # 线程串行，实测把建连 TTFB p50 拖到 3 秒、单核打满。漂移是 bug 信号而非
+    # 常态，最终一致即可：每 256 次写操作对账一次，且不少于 5 秒一次。
+    _VERIFY_EVERY = 256
+    _VERIFY_MIN_INTERVAL = 5.0
+
+    def _verify_counts(self, where="", force=False):
         """计数与 online_users 对账（必须已持有 user_lock）
 
-        两套事实长期必然漂移，所以每次写操作后校验一次，漂了就按派生值纠正并 WARNING。
+        两套事实长期必然漂移，定期校验，漂了就按派生值纠正并 WARNING。
+        **内部按次数/时间节流**，调用点可以放心放在热路径上；
+        低频兜底（reconcile 线程、测试）传 `force=True` 立即执行。
         """
+        if not force:
+            now = time.monotonic()
+            self._verify_calls = getattr(self, '_verify_calls', 0) + 1
+            due_by_count = (self._verify_calls % self._VERIFY_EVERY) == 0
+            due_by_time = (now - getattr(self, '_verify_last', 0.0)) >= self._VERIFY_MIN_INTERVAL
+            if not (due_by_count or due_by_time):
+                return
+            self._verify_last = now
+
         users = {name: len(conns) for name, conns in self.online_users.items() if conns}
         mounts = defaultdict(int)
         for conns in self.online_users.values():
@@ -599,27 +724,60 @@ class ConnectionManager:
                                 f"{self.mount_connection_count[mount]} -> 0")
                 del self.mount_connection_count[mount]
 
+        # 单 IP 计数对账：仅在启用过（表非空）或有在线记录时执行，
+        # full 模式未配置 ip 限制时两处都为空，零开销。
+        ips = defaultdict(int)
+        for conns in self.online_users.values():
+            for conn in conns:
+                ip = conn.get('ip_address')
+                if ip:
+                    ips[ip] += 1
+        if self.ip_connection_count or ips:
+            for ip, expect in ips.items():
+                actual = self.ip_connection_count.get(ip, 0)
+                if actual != expect:
+                    log_warning(f"连接计数漂移已纠正 [{where}] IP {ip}: {actual} -> {expect}")
+                    self.ip_connection_count[ip] = expect
+            for ip in list(self.ip_connection_count.keys()):
+                if ip not in ips:
+                    del self.ip_connection_count[ip]
+
     def try_reserve_slot(self, username, mount_name=None, ip_address="", user_agent="",
                          protocol_version="1.0", client_socket=None, limit=None,
-                         connection_id=None):
+                         connection_id=None, ip_limit=None):
         """限流判定 + 占位，同一把 user_lock 内完成。
 
         ★ 这是唯一允许的"检查连接数"入口。原来两处鉴权各写一遍
         "读计数 → 比较 → 返回"，读和加之间不在同一把锁里，并发重连可以
         同时通过检查（现场两条并发探测就有一条挤进第 4 条）。
 
+        limit=0 或负数表示不限制（auth_mode=upload_only 下载侧即用 0：
+        所有匿名连接共用一个占位用户名，按用户限流没有意义）。
+        ip_limit>0 时额外做单 IP 限流（upload_only 的替代保护手段）。
+
         返回 (True, None, connection_id) 或 (False, reason, None)。
-        limit=0 或负数表示不限制。
         """
         try:
             if limit is None:
                 limit = getattr(config, 'MAX_CONNECTIONS_PER_USER', 3)
+            if ip_limit is None:
+                ip_limit = 0
 
             with self.user_lock:
-                # 限流必须基于 prune 后的真实数；socket 探测在锁内做，
-                # 但只探测本用户，代价可接受（正常 0~3 条）
-                self._prune_locked_unsafe(username)
-                current = len(self.online_users.get(username) or [])
+                # 不要在这里做 socket 探测！
+                # `_prune_locked_unsafe` 每扫一条记录都要 getsockopt + recv(MSG_PEEK)，
+                # 而 upload_only 下所有匿名客户端共用一个占位用户名：
+                #   N 条在线 → 每来一个新连接就 1 次扫描 × N 次系统调用，且持着
+                #   user_lock 让 4 个认证线程串行 —— 实测 5,000 连接时认证线程
+                #   全部卡在这行，客户端 30s 超时（12,000 只能连上 5,200）。
+                # 现在只做纯内存的"超时/已关闭"筛选；socket 级僵尸判定交给
+                # 后台 reconcile（`prune_stale_connections`，锁外探测）。
+                # limit 与 ip_limit 都为 0 时连筛选都省掉：没有限额就不需要精确计数。
+                if limit or ip_limit:
+                    self._prune_locked_unsafe(username, need_below=limit or 0)
+                    current = len(self.online_users.get(username) or [])
+                else:
+                    current = 0
 
                 if limit and limit > 0 and current >= limit:
                     log_warning(
@@ -628,15 +786,30 @@ class ConnectionManager:
                     )
                     return False, f"User connection limit exceeded (max: {limit})", None
 
+                if ip_limit and ip_limit > 0 and ip_address:
+                    ip_current = self.ip_connection_count.get(ip_address, 0)
+                    if ip_current >= ip_limit:
+                        log_warning(
+                            f"拒绝连接: IP {ip_address} 已达上限 "
+                            f"({ip_current}/{ip_limit}), 挂载点 {mount_name}"
+                        )
+                        return False, f"IP connection limit exceeded (max: {ip_limit})", None
+
                 record = self._new_connection_record(
                     username, mount_name, ip_address, user_agent,
                     protocol_version, client_socket, connection_id
                 )
                 self.online_users.setdefault(username, []).append(record)
+                self._conn_index[record['connection_id']] = record
+                self._conn_pos[record['connection_id']] = \
+                    len(self.online_users[username]) - 1
                 # 写路径主动维护缓存，_verify_counts 只用来兜底抓真漂移
                 self.user_connection_count[username] = len(self.online_users[username])
                 self.mount_connection_count[mount_name] = \
                     self.mount_connection_count.get(mount_name, 0) + 1
+                if ip_address:
+                    self.ip_connection_count[ip_address] = \
+                        self.ip_connection_count.get(ip_address, 0) + 1
                 self._verify_counts(where='reserve')
                 log_info(f"用户 {username} IP: {ip_address} 已连接，从挂载点 {mount_name} 开始订阅RTCM数据")
                 log_debug(f"连接ID生成: {record['connection_id']}, "
@@ -646,11 +819,25 @@ class ConnectionManager:
             log_error(f"预留连接名额失败: {e}", exc_info=True)
             return False, "Internal error while reserving connection slot", None
 
-    def _prune_locked_unsafe(self, username):
-        """只清理指定用户的失效记录（调用方已持有 user_lock，socket 可能阻塞）
+    # 限流前最多探测多少条 socket。僵尸判定是"防名额被吃掉"的兜底，
+    # 不需要对几万条记录全扫——探测最老的几条就够发现典型泄漏。
+    _PRUNE_PROBE_LIMIT = 8
 
-        仅供 try_reserve_slot 用：鉴权路径上不能放大到全表探测。
-        超时判据同样生效，但是用"最老的先清"，不按挂载点整批。
+    def _prune_locked_unsafe(self, username, need_below=0):
+        """限流前的清理：先纯内存筛选，必要时限量探测 socket。
+
+        两条判据按代价从低到高：
+          1. 记录已被标记 closed（正常断开路径会标记）—— 纯内存
+          2. 空闲时间超过 CONNECTION_IDLE_PRUNE / CONNECTION_TIMEOUT —— 纯内存
+          3. socket 已死但对端没走断开路径 —— **系统调用**，只在必要时做
+
+        第 3 条为什么必须限量：upload_only 下所有匿名客户端共用一个占位
+        用户名，N 条在线时每个新连接都要扫 N 条、做 N 次 getsockopt+MSG_PEEK，
+        还持着 user_lock 让 4 个认证线程串行 —— 实测 5,000 连接时认证线程
+        全部堵死，12,000 客户端只有 5,200 能连上（客户端 30s 超时）。
+
+        调用方 limit/ip_limit 都为 0（不限流）时根本不会调到这里。
+        `need_below`：当前用户连接数必须降到这个值以下，才需要做 socket 探测。
         """
         conns = self.online_users.get(username)
         if not conns:
@@ -658,18 +845,32 @@ class ConnectionManager:
         timeout = getattr(config, 'CONNECTION_IDLE_PRUNE', 0) \
             or getattr(config, 'CONNECTION_TIMEOUT', 1800)
         now = time.time()
-        for conn in list(conns):
-            cid = conn['connection_id']
-            reason = None
+        victims = []
+        for conn in conns:
             if conn.get('closed'):
-                reason = '已被标记关闭'
-            elif self._peek_socket_state(conn.get('client_socket')) == 'dead':
-                reason = 'socket 已失效'
-            elif timeout and timeout > 0 and (now - (conn.get('last_activity') or now)) > timeout:
-                reason = f"空闲超过 {timeout}s"
-            if reason:
-                self._remove_one(username, cid, reason=f'prune:{reason}')
-        self._verify_counts(where='reserve-prune')
+                victims.append((conn, '已被标记关闭'))
+            elif timeout and timeout > 0 and \
+                    (now - (conn.get('last_activity') or now)) > timeout:
+                victims.append((conn, f"空闲超过 {timeout}s"))
+        for conn, reason in victims:
+            self._remove_one(username, conn['connection_id'], reason=f'prune:{reason}')
+
+        # 仍然占满上限 → 才值得花系统调用去辨认"活着但已消失"的僵尸
+        conns = self.online_users.get(username)
+        if (need_below and conns and len(conns) >= need_below):
+            candidates = sorted(
+                conns, key=lambda c: c.get('last_activity') or 0
+            )[:self._PRUNE_PROBE_LIMIT]
+            # 候选集合本身有界（≤8 条），就把它查完：
+            # "够用就停"会让同一批僵尸分批被清，名额仍被咬着不放。
+            for conn in candidates:
+                if self._peek_socket_state(conn.get('client_socket')) != 'dead':
+                    continue
+                self._remove_one(username, conn['connection_id'],
+                                 reason='prune:socket 已失效')
+
+        if victims:
+            self._verify_counts(where='reserve-prune')
 
     def add_user_connection(self, username, mount_name, ip_address, user_agent="", protocol_version="1.0", client_socket=None):
         """添加用户连接（不判限流；限流请用 try_reserve_slot）"""
@@ -713,15 +914,6 @@ class ConnectionManager:
             self._verify_counts(where='remove-fallback')
             return removed
 
-    def mark_connection_closed(self, username, connection_id):
-        """只标记关闭，不移除（供析构/延迟清理用）"""
-        with self.user_lock:
-            for conn in self.online_users.get(username) or []:
-                if conn['connection_id'] == connection_id:
-                    conn['closed'] = True
-                    return True
-            return False
-    
     def update_mount_data_stats(self, mount_name, data_size):
         """更新挂载点数据统计
 
@@ -743,30 +935,36 @@ class ConnectionManager:
             return True
     
     def update_user_activity(self, username, connection_id, bytes_sent=0):
-        """更新用户状态"""
+        """更新用户状态
+
+        这是发送侧的 1Hz 热路径（每连接一次），必须 O(1)：
+        先用 `_conn_index` 直查，再核对 `closed`；未命中才回退线性扫描
+        （索引只在 `try_reserve_slot` / `_remove_one` 两处维护，回退分支
+        是给"记录由外部路径塞进 online_users"的兜底，正常永不走）。
+        """
+        record = self._conn_index.get(connection_id)
+        if record is not None and not record.get('closed'):
+            # bytes_sent 用 += 而非赋值：调用方传的是增量
+            record['last_activity'] = time.time()
+            if bytes_sent:
+                record['bytes_sent'] += bytes_sent
+            return True
+
+        # 慢路径：索引缺失或记录已标记关闭（可能已被移除，也可能只是标记）
         with self.user_lock:
-            if username not in self.online_users:
+            conns = self.online_users.get(username)
+            if not conns:
                 log_debug(f"用户状态更新失败 - 用户 {username} 不在线")
                 return False
-            
-            connection_found = False
-            for conn in self.online_users[username]:
+            for conn in conns:
                 if conn['connection_id'] == connection_id:
-                    old_bytes = conn['bytes_sent']
                     conn['last_activity'] = time.time()
-                    conn['bytes_sent'] += bytes_sent
-                    connection_found = True
-                    
-                    # 移除频繁的用户活动更新debug日志，避免刷屏
-                    # if bytes_sent > 0:
-                    #     log_debug(f"用户 {username} 信息更新: 连接ID={connection_id}, 本次发送={bytes_sent}B, 累计发送={conn['bytes_sent']}B (原{old_bytes}B), 挂载点={conn['mount_name']}")
-                    break
-            
-            if not connection_found:
-                log_debug(f"用户状态更新失败 - 连接ID {connection_id} 不存在于用户 {username}")
-                return False
-            
-            return True
+                    if bytes_sent:
+                        conn['bytes_sent'] += bytes_sent
+                    self._conn_index[connection_id] = conn
+                    return True
+            log_debug(f"用户状态更新失败 - 连接ID {connection_id} 不存在于用户 {username}")
+            return False
     
     def is_mount_online(self, mount_name):
         """检查本地源站是否在线（上传侧占用判定专用，不要改成 available）"""
@@ -915,10 +1113,6 @@ class ConnectionManager:
             mount_info = self.online_mounts.get(mount_name)
             return mount_info.to_dict() if mount_info is not None else None
     
-    def get_user_connections(self, username):
-        """获取用户连接信息"""
-        return self.online_users.get(username, [])
-    
     def get_mount_statistics(self, mount_name: str) -> Optional[Dict[str, Any]]:
         """获取挂载点统计信息（外部源字段对齐）"""
         with self.mount_lock:
@@ -1009,13 +1203,18 @@ class ConnectionManager:
             local_names.add(row['mount'])
         return mount_list
     
-    def get_statistics(self):
+    def get_statistics(self, include_users=True):
         """获取总体统计信息
 
         口径说明（前端"用户数"曾经对不上就出在这里）：
         - total_users       在线**账号**数（同一账号多条连接只算一个人）
         - total_connections 在线**连接**数（每条 NTRIP 拉流连接算一条）
         - users             逐连接的明细，长度等于 total_connections
+
+        `include_users=False` 供后台统计线程用：它只要计数，不要 12,000 条
+        明细。旧实现在后台每 10 秒给每条连接建一个 dict（12k 个对象/次），
+        而且全程持着 `user_lock` —— 建连和断开都得排队等它，最坏把握手
+        卡进 `.19` 的 10 秒超时。Web 的 /api/connections 仍走默认值。
         """
         with self.mount_lock, self.user_lock:
             ext = _external_manager()
@@ -1089,15 +1288,16 @@ class ConnectionManager:
                     })
             
             user_stats = []
-            for username, connections in self.online_users.items():
-                for conn in connections:
-                    user_stats.append({
-                        'username': username,
-                        'mount_name': conn['mount_name'],
-                        'ip_address': conn['ip_address'],
-                        'connect_time': conn['connect_time'],
-                        'bytes_sent': conn['bytes_sent']
-                    })
+            if include_users:
+                for username, connections in self.online_users.items():
+                    for conn in connections:
+                        user_stats.append({
+                            'username': username,
+                            'mount_name': conn['mount_name'],
+                            'ip_address': conn['ip_address'],
+                            'connect_time': conn['connect_time'],
+                            'bytes_sent': conn['bytes_sent']
+                        })
             
             return {
                 'total_mounts': total_mounts,
@@ -1339,13 +1539,17 @@ def get_connection_manager():
                 _connection_manager = ConnectionManager()
     return _connection_manager
 
-def add_mount_connection(mount_name, ip_address, user_agent="", protocol_version="1.0"):
+def add_mount_connection(mount_name, ip_address, user_agent="", protocol_version="1.0",
+                         client_socket=None, replace_existing=False):
     """添加挂载点连接"""
-    return get_connection_manager().add_mount_connection(mount_name, ip_address, user_agent, protocol_version)
+    return get_connection_manager().add_mount_connection(
+        mount_name, ip_address, user_agent, protocol_version,
+        client_socket=client_socket, replace_existing=replace_existing)
 
-def remove_mount_connection(mount_name):
-    """移除挂载点连接"""
-    return get_connection_manager().remove_mount_connection(mount_name)
+def remove_mount_connection(mount_name, reason="主动断开", owner=None):
+    """移除挂载点连接（`owner` 用于同 IP 重连的身份校验）"""
+    return get_connection_manager().remove_mount_connection(
+        mount_name, reason, owner=owner)
 
 def add_user_connection(username, mount_name, ip_address, user_agent="", protocol_version="1.0", client_socket=None):
     """添加用户连接"""
@@ -1373,11 +1577,11 @@ def get_user_connection_count(username, prune=False):
 
 def try_reserve_slot(username, mount_name=None, ip_address="", user_agent="",
                      protocol_version="1.0", client_socket=None, limit=None,
-                     connection_id=None):
+                     connection_id=None, ip_limit=None):
     """限流判定 + 占位（原子）"""
     return get_connection_manager().try_reserve_slot(
         username, mount_name, ip_address, user_agent,
-        protocol_version, client_socket, limit, connection_id
+        protocol_version, client_socket, limit, connection_id, ip_limit
     )
 
 def prune_stale_connections(timeout=None, check_socket=True, reason_tag='prune'):

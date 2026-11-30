@@ -1,6 +1,6 @@
 # NTRIP Caster Docker 安装和使用教程
 
-本教程将指导您如何使用 Docker 快速部署和运行 NTRIP Caster v2.3.8。
+本教程将指导您如何使用 Docker 快速部署和运行 NTRIP Caster v2.4.0。
 
 > **镜像仓库选择**：本教程面向中国区用户，默认使用腾讯云镜像仓库（无需登录、国内直连快）。国际用户可把下面命令中的镜像地址换成 Docker Hub 官方镜像（把 `ccr.ccs.tencentyun.com/2rtk/ntripcaster` 换成 `2rtk/ntripcaster` 即可），两者内容完全一致。
 >
@@ -75,12 +75,25 @@ sudo systemctl enable docker
 # 拉取并直接运行，镜像会自动创建所需目录和配置文件
 docker run -d \
   --name ntrip-caster \
+  --restart unless-stopped \
+  --ulimit nofile=65536:65536 \
+  --pids-limit 16384 \
+  --stop-timeout 25 \
+  --sysctl net.core.somaxconn=65535 \
+  --sysctl net.ipv4.tcp_max_syn_backlog=65535 \
+  --sysctl net.core.netdev_max_backlog=65535 \
   -p 2101:2101 \
   -p 5757:5757 \
+  -e NTRIP_IO_MODE=epoll \
+  -e NTRIP_LISTEN_BACKLOG=32768 \
+  -e NTRIP_SOCKET_RCVBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=16384 \
   ccr.ccs.tencentyun.com/2rtk/ntripcaster:latest
 ```
 
 > **说明：** 镜像内置了启动脚本，会自动创建必要的目录（logs、data、config）并初始化默认配置文件。数据将存储在容器内部，只要不删除容器，数据就会持久化保存。适合快速测试、体验和轻量级部署。
+>
+> 上述参数按 12000 个并发连接配置。若 Docker 运行在 rootless 模式或禁止设置 `net.*` sysctl，请移除三条 `--sysctl` 参数，改在宿主机配置相同的网络内核参数。
 >
 > **数据持久化：** 只要容器不被删除（`docker rm`），所有数据（日志、数据库、配置）都会保留。重启容器（`docker restart ntrip-caster`）不会丢失数据。
 
@@ -101,11 +114,22 @@ docker run --rm ccr.ccs.tencentyun.com/2rtk/ntripcaster:latest cat /app/config.i
 # 4. 运行容器
 docker run -d \
   --name ntrip-caster \
+  --restart unless-stopped \
+  --ulimit nofile=65536:65536 \
+  --pids-limit 16384 \
+  --stop-timeout 25 \
+  --sysctl net.core.somaxconn=65535 \
+  --sysctl net.ipv4.tcp_max_syn_backlog=65535 \
+  --sysctl net.core.netdev_max_backlog=65535 \
   -p 2101:2101 \
   -p 5757:5757 \
   -v $(pwd)/ntrip-data/logs:/app/logs \
   -v $(pwd)/ntrip-data/data:/app/data \
   -v $(pwd)/ntrip-data/config:/app/config \
+  -e NTRIP_IO_MODE=epoll \
+  -e NTRIP_LISTEN_BACKLOG=32768 \
+  -e NTRIP_SOCKET_RCVBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=16384 \
   ccr.ccs.tencentyun.com/2rtk/ntripcaster:latest
 ```
 
@@ -198,11 +222,21 @@ docker run -d \
 docker run -d \
   --name ntrip-caster \
   --restart unless-stopped \
+  --ulimit nofile=65536:65536 \
+  --pids-limit 16384 \
+  --stop-timeout 25 \
+  --sysctl net.core.somaxconn=65535 \
+  --sysctl net.ipv4.tcp_max_syn_backlog=65535 \
+  --sysctl net.core.netdev_max_backlog=65535 \
   -p 2101:2101 \
   -p 5757:5757 \
   -e NTRIP_PORT=2101 \
   -e WEB_PORT=5757 \
   -e DEBUG_MODE=false \
+  -e NTRIP_IO_MODE=epoll \
+  -e NTRIP_LISTEN_BACKLOG=32768 \
+  -e NTRIP_SOCKET_RCVBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=16384 \
   -v $(pwd)/data/logs:/app/logs \
   -v $(pwd)/data/data:/app/data \
   -v $(pwd)/data/config:/app/config \
@@ -224,6 +258,9 @@ docker run -d \
 - `NTRIP_PORT`: NTRIP 服务端口（默认：2101）
 - `WEB_PORT`: Web 服务端口（默认：5757）
 - `DEBUG_MODE`: 调试模式（默认：false）
+- `NTRIP_IO_MODE`: 网络模型（Docker 默认：epoll）
+- `NTRIP_LISTEN_BACKLOG`: 监听队列长度（默认：32768）
+- `NTRIP_SOCKET_RCVBUF` / `NTRIP_SOCKET_SNDBUF`: 单连接收发缓冲区，单位字节
 - `DATABASE_PATH`: 数据库路径（默认：data/2rtk.db）
 - `SECRET_KEY`: 应用密钥
 
@@ -498,6 +535,6 @@ docker exec ntrip-caster python /app/healthcheck.py
 
 ---
 
-**版本信息：** NTRIP Caster v2.3.8  
+**版本信息：** NTRIP Caster v2.4.0
 **更新时间：** 2025年8月  
 **作者：** i@jia.im

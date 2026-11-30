@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# NTRIP Caster 一键无损更新脚本 v2.3.8
+# NTRIP Caster 一键无损更新脚本 v2.4.0
 #
 # 功能：自动检测部署形态（源码+systemd / Docker），从可用源拉取最新版本，
 #       升级前先检查并停止正在运行的旧版本（systemd 服务 + 游离进程 + 端口），
@@ -31,10 +31,28 @@ log_step()  { echo -e "${BLUE}[STEP]${NC} $1"; }
 log_ok()    { echo -e "${CYAN}[OK]${NC} $1"; }
 
 # ==================== 常量 ====================
-SCRIPT_VERSION="2.3.8"
+SCRIPT_VERSION="2.4.0"
 INSTALL_DIR="/opt/2rtk"
 CONFIG_DIR="/etc/2rtk"
 LOG_DIR="/var/log/2rtk"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+UPDATE_SUPPORT="$SCRIPT_DIR/scripts/update_support.py"
+RUNTIME_LIMITS="$SCRIPT_DIR/scripts/runtime_limits.sh"
+
+version_is_newer() {
+    local new_version="$1"
+    local old_version="$2"
+    local py="$INSTALL_DIR/venv/bin/python3"
+    [ -x "$py" ] || py=$(command -v python3 || command -v python || true)
+
+    if [ -n "$py" ] && [ -f "$UPDATE_SUPPORT" ]; then
+        "$py" "$UPDATE_SUPPORT" version-newer "$new_version" "$old_version"
+        return $?
+    fi
+
+    [ "$new_version" != "$old_version" ] || return 1
+    [ "$(printf '%s\n%s\n' "$new_version" "$old_version" | sort -V | tail -1)" = "$new_version" ]
+}
 
 # install.sh 创建的服务名是 2rtk.service，ExecStart=/opt/2rtk/venv/bin/python3 /opt/2rtk/main.py，
 # 停止命令：systemctl stop 2rtk
@@ -387,6 +405,26 @@ else
 fi
 
 # ==================== 备份函数 ====================
+backup_source_database() {
+    local db_path="${INSTALL_DIR}/data/2rtk.db"
+    local backup_path="$BACKUP_DIR/2rtk.db"
+    local py="$INSTALL_DIR/venv/bin/python3"
+
+    [ -f "$db_path" ] || return 0
+    rm -f "$backup_path" "$backup_path-wal" "$backup_path-shm"
+
+    if [ -x "$py" ] && [ -f "$UPDATE_SUPPORT" ] \
+        && "$py" "$UPDATE_SUPPORT" snapshot-sqlite "$db_path" "$backup_path"; then
+        log_ok "已备份数据库（SQLite 一致快照）: $db_path"
+        return 0
+    fi
+
+    cp -a "$db_path" "$backup_path" 2>/dev/null || return 1
+    [ ! -f "$db_path-wal" ] || cp -a "$db_path-wal" "$backup_path-wal" 2>/dev/null || return 1
+    [ ! -f "$db_path-shm" ] || cp -a "$db_path-shm" "$backup_path-shm" 2>/dev/null || return 1
+    log_warn "SQLite 快照工具不可用，已同时备份 db/wal/shm: $db_path"
+}
+
 do_backup() {
     log_step "创建备份..."
     mkdir -p "$BACKUP_DIR"
@@ -398,11 +436,7 @@ do_backup() {
     fi
 
     # 备份数据库
-    DB_PATH="${INSTALL_DIR}/data/2rtk.db"
-    if [ -f "$DB_PATH" ]; then
-        cp -a "$DB_PATH" "$BACKUP_DIR/2rtk.db" 2>/dev/null
-        log_ok "已备份数据库: $DB_PATH"
-    fi
+    backup_source_database
 
     # Docker 形态额外记录当前镜像 ID（用于回滚）
     if [ "$DEPLOY_MODE" = "docker" ]; then
@@ -416,6 +450,13 @@ do_backup() {
 do_rollback() {
     log_warn "开始回滚..."
     if [ "$DEPLOY_MODE" = "source" ]; then
+        # 必须先停服再覆盖代码和数据库，避免把备份库写到正在使用的 SQLite 连接下。
+        if ! stop_service_fully; then
+            log_error "服务未能安全停止，已拒绝覆盖数据库和代码"
+            log_warn "请手动处理端口占用后，从 $BACKUP_DIR 恢复"
+            return 1
+        fi
+
         # 源码形态：优先回滚代码（若有备份），再恢复数据库和配置
         if [ -d "$BACKUP_DIR/opt_2rtk_bak" ]; then
             log_step "回滚代码..."
@@ -433,7 +474,12 @@ do_rollback() {
         fi
         # 恢复数据库
         if [ -f "$BACKUP_DIR/2rtk.db" ]; then
+            rm -f "${INSTALL_DIR}/data/2rtk.db-wal" "${INSTALL_DIR}/data/2rtk.db-shm"
             cp -a "$BACKUP_DIR/2rtk.db" "${INSTALL_DIR}/data/2rtk.db" 2>/dev/null
+            for suffix in -wal -shm; do
+                [ ! -f "$BACKUP_DIR/2rtk.db${suffix}" ] \
+                    || cp -a "$BACKUP_DIR/2rtk.db${suffix}" "${INSTALL_DIR}/data/2rtk.db${suffix}" 2>/dev/null
+            done
             log_ok "已回滚数据库"
         fi
         # 恢复配置文件
@@ -445,16 +491,8 @@ do_rollback() {
         if [ ! -L "$INSTALL_DIR/config.ini" ] && [ -f "$CONFIG_DIR/config.ini" ]; then
             ln -sf "$CONFIG_DIR/config.ini" "$INSTALL_DIR/config.ini" 2>/dev/null
         fi
-        # 重启服务使其回到旧版本运行状态。
-        # 用同一套「彻底停止 + 确认端口释放」逻辑：更新失败时新进程可能仍占着端口
-        # 或在 auto-restart 循环中，直接 start 会继续因端口冲突起不来。
-        if stop_service_fully; then
-            start_service
-            log_ok "已重启服务（旧版本）"
-        else
-            log_warn "端口仍被占用，回滚后服务未能自动启动"
-            log_warn "请手动处理后执行: systemctl start $SERVICE_NAME"
-        fi
+        start_service
+        log_ok "已重启服务（旧版本）"
     elif [ "$DEPLOY_MODE" = "docker" ]; then
         # Docker 形态：用旧镜像重建容器（compose 归属信息由 update_docker 记录）
         docker_rollback || log_warn "容器未能自动回滚，请用备份目录中的 recreate_container.sh 手动重建"
@@ -1121,6 +1159,16 @@ update_source() {
     fi
 
     if [ -n "$old_version" ] && [ -n "$new_version" ]; then
+        if [ "$FORCE_UPDATE" -eq 0 ]; then
+            version_is_newer "$new_version" "$old_version"
+            local _version_rc=$?
+            if [ "$_version_rc" -ne 0 ]; then
+                log_error "远端版本 v$new_version 不高于当前版本 v$old_version，已拒绝降级"
+                log_warn "如确认要降级，请显式使用: bash update.sh --force"
+                rm -rf "$tmp_clone" "$BACKUP_DIR" 2>/dev/null
+                exit 1
+            fi
+        fi
         log_info "发现新版本: v$old_version -> v$new_version"
     else
         log_info "开始更新（版本号无法比对，按需强制更新）"
@@ -1143,7 +1191,7 @@ update_source() {
     # 服务已静止，重新备份一次数据库：do_backup 是在服务运行期间做的，
     # 这里覆盖为静止状态的一致快照，回滚时更安全。
     if [ -f "$INSTALL_DIR/data/2rtk.db" ] && [ -d "$BACKUP_DIR" ]; then
-        cp -a "$INSTALL_DIR/data/2rtk.db" "$BACKUP_DIR/2rtk.db" 2>/dev/null \
+        backup_source_database \
             && log_ok "已刷新数据库备份（服务静止状态）"
     fi
 
@@ -1272,6 +1320,19 @@ EOF
                 log_info "已禁用重复的旧单元 ${_o}.service（统一由 ${SERVICE_NAME} 托管）"
             fi
         done
+
+        if [ -f "$INSTALL_DIR/scripts/runtime_limits.sh" ]; then
+            . "$INSTALL_DIR/scripts/runtime_limits.sh"
+            write_systemd_limits "/etc/systemd/system" "$SERVICE_NAME"
+            write_sysctl_limits "/etc/sysctl.d"
+            if sysctl --system >/dev/null 2>&1; then
+                log_ok "已应用 epoll/12k 内核与 systemd 限制"
+            else
+                log_warn "内核参数应用失败，服务启动时仍会通过 drop-in 重试"
+            fi
+        else
+            log_warn "新版缺少 scripts/runtime_limits.sh，未更新 12k 系统限制"
+        fi
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
 
@@ -1293,6 +1354,17 @@ EOF
             log_warn "配置版本号同步失败（不影响程序运行）"
         fi
         rm -f "$_cfg_tmp"
+    fi
+
+    # 记录用户是否已经显式选择过 io 模式；只有 merge 新插入了 [io] 时才切 epoll，
+    # 用户原来的 thread 选择必须保留。
+    local had_io_mode=0
+    if awk '
+        /^[[:space:]]*\[/ { sec=$0; gsub(/[\[\][:space:]]/, "", sec) }
+        sec=="io" && /^[[:space:]]*mode[[:space:]]*=/ { found=1 }
+        END { exit(found ? 0 : 1) }
+    ' "$CONFIG_DIR/config.ini" 2>/dev/null; then
+        had_io_mode=1
     fi
 
     # 补全新版本新增的配置项（不覆盖已有值）。
@@ -1320,6 +1392,21 @@ EOF
             printf '%s\n' "$_merge_out" | tail -2 | while IFS= read -r _l; do
                 [ -n "$_l" ] && log_info "  $_l"
             done
+        fi
+
+        if [ "$had_io_mode" -eq 0 ]; then
+            local _io_tmp="${CONFIG_DIR}/.config.ini.io.tmp"
+            if awk '
+                /^[[:space:]]*\[/ { sec=$0; gsub(/[\[\][:space:]]/, "", sec) }
+                sec=="io" && !done && /^[[:space:]]*mode[[:space:]]*=/ { print "mode = epoll"; done=1; next }
+                { print }
+            ' "$CONFIG_DIR/config.ini" > "$_io_tmp" 2>/dev/null && [ -s "$_io_tmp" ]; then
+                cat "$_io_tmp" > "$CONFIG_DIR/config.ini"
+                log_ok "新配置已启用 epoll 数据面"
+            else
+                log_warn "epoll 配置写入失败，请检查 [io] mode"
+            fi
+            rm -f "$_io_tmp"
         fi
     fi
 
@@ -1558,6 +1645,13 @@ write_recreate_script() {
         *) run_args+=("--network '$(_sq "$network")'") ;;
     esac
 
+    if [ -f "$RUNTIME_LIMITS" ]; then
+        . "$RUNTIME_LIMITS"
+        while IFS= read -r line; do
+            [ -n "$line" ] && run_args+=("$line")
+        done < <(docker_runtime_args_quoted)
+    fi
+
     {
         printf '#!/bin/bash\n'
         printf '# 由 update.sh %s 自动生成（%s）\n' "$SCRIPT_VERSION" "$(date '+%Y-%m-%d %H:%M:%S')"
@@ -1750,7 +1844,7 @@ update_docker() {
     fi
 
     # ---------- 0) 记录现状（升级失败要能原样还原） ----------
-    local old_image_id="" old_image_name=""
+    local old_image_id="" old_image_name="" compose_override=""
     old_image_id=$(ci "$CONTAINER_NAME" '{{.Image}}')
     old_image_name=$(ci "$CONTAINER_NAME" '{{.Config.Image}}')
 
@@ -1774,6 +1868,23 @@ update_docker() {
     esac
 
     mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+    if [ -n "$DOCKER_COMPOSE_PROJECT" ] && [ -n "$DOCKER_COMPOSE_SVC" ] \
+        && [ -f "$RUNTIME_LIMITS" ]; then
+        compose_override="$BACKUP_DIR/docker-compose.runtime-limits.yml"
+        . "$RUNTIME_LIMITS"
+        if write_compose_runtime_override "$compose_override" "$DOCKER_COMPOSE_SVC"; then
+            if [ -n "$DOCKER_COMPOSE_FILES" ]; then
+                DOCKER_COMPOSE_FILES="${DOCKER_COMPOSE_FILES},${compose_override}"
+            else
+                DOCKER_COMPOSE_FILES="$compose_override"
+            fi
+            log_ok "已生成 compose 12k 运行时限制覆盖文件"
+        else
+            log_warn "compose 12k 覆盖文件生成失败"
+        fi
+    elif [ -n "$DOCKER_COMPOSE_PROJECT" ]; then
+        log_warn "无法确定 compose 服务名，未自动追加 12k 运行时限制"
+    fi
     write_recreate_script "$CONTAINER_NAME" "$BACKUP_DIR/recreate_container.sh" 2>/dev/null || true
     echo "$old_image_id" > "$BACKUP_DIR/docker_old_image_id.txt" 2>/dev/null || true
     echo "$old_image_name" > "$BACKUP_DIR/docker_old_image_name.txt" 2>/dev/null || true

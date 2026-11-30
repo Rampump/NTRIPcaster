@@ -339,15 +339,17 @@ def case2_20_cycles(cookies, log_dir):
     check('连接明细里没有 closed 的僵尸',
           all(not c.get('closed') for c in conns), conns[:2])
 
-    # §2.1：一次断开只记一条日志 —— 「已连接」条数必须等于
-    # "Client disconnected" 条数（原来是 remove_client 内一次 +
-    #  _keep_connection_alive finally 一次，断开数会翻倍）。
+    # §2.1：一次断开只记一条日志；连接/断开事件现按“事件 + 挂载点”
+    # 60 秒采样，因此这里只能要求有记录但不超过实际连接数。采样器会在
+    # 下一次放行时补报被抑制条数，完整计数由 test_memory_cpu.py 验证。
     main_lines = read_tail(os.path.join(log_dir, 'main.log'), n=5000)
     ntrip_lines = read_tail(os.path.join(log_dir, 'ntrip.log'), n=5000)
     connected = len(grep(main_lines, r'开始订阅RTCM数据'))
-    disconnected = len(grep(ntrip_lines, r'Client disconnected:'))
+    disconnected = len(grep(
+        ntrip_lines, r'Client disconnected:|已从挂载点 ghost 断开'))
     print(f"    · 已连接 {connected} 条 / Client disconnected {disconnected} 条")
-    check('一次断开只记一条（连接数 == 断开数）', connected == disconnected,
+    check('断开未重复记账且日志风暴已限频',
+          0 < disconnected <= connected,
           f'connected={connected} disconnected={disconnected}')
     check('日志里没有"移除连接未命中"的异常',
           not grep(ntrip_lines, r'移除连接未命中'),

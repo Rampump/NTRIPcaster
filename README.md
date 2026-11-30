@@ -68,6 +68,33 @@ docker run -d --name ntrip-caster -p 2101:2101 -p 5757:5757 ccr.ccs.tencentyun.c
 | NTRIP service: | `ntrip://yourserverip:2101` |
 | Default account: | `admin` / `admin123` — **change this password immediately** |
 
+## Data Plane: thread vs epoll
+
+The NTRIP data plane has two interchangeable implementations, selected by one switch:
+
+| `[io] mode` / `NTRIP_IO_MODE` | Behaviour |
+|---|---|
+| `thread` (default) | One thread per connection — the original implementation, always available |
+| `epoll` | Single reactor, event-driven — Linux only, ≈5–7KB RSS per connection, ≈6% of one core per 1,000 subscriptions |
+| `auto` | `epoll` on Linux, `thread` everywhere else |
+
+The startup log always states which one is live — `io_mode=epoll, 实现=EpollNTRIPCaster`.
+If epoll is configured on a platform without `EpollSelector` (Windows / macOS), the service
+falls back to `thread` and logs a warning instead of failing to start.
+
+Measured on Linux 6.6 (12,000 subscriptions, 1KB/s each, 794MB cgroup limit): zero drops,
+112MB RSS + 34MB kernel socket buffer, 8 threads, 40% of one core. The single-core ceiling
+is around 8,000 connections at 1Hz; going higher needs multi-process sharding or moving the
+fan-out down into C.
+
+Before switching to epoll, check three things: `ulimit -n` ≥ target connection count, and both
+`net.core.somaxconn` and `net.ipv4.tcp_max_syn_backlog` ≥ `[io] listen_backlog` (default
+32768). Miss one and SYN packets are dropped during a connect storm — the symptom is "CPU and
+memory both look fine, but only half the clients connect".
+Rollout and rollback: switch `NTRIP_IO_MODE` from `thread` to `epoll`, then remove the variable
+to fall back to the default. All three stages must behave identically (byte-for-byte identical
+forwarding). Rollback is deleting that one environment variable and restarting.
+
 ## External Caster Relay (optional)
 
 Off by default. Set `EXTERNAL_CASTER_ENABLED=true` and add upstream casters in **Settings → External casters** (host, port, credentials, account pool). `EXTERNAL_CASTER_UI_ENABLED=false` keeps the backend relay running while hiding the configuration page — useful for test servers.
@@ -87,7 +114,8 @@ Many upstream casters enforce their own per-user connection cap — some even ad
 - Relays close after a 5-second grace with no subscribers, or 60 seconds idle. SOURCETABLEs refresh every 6 hours with exponential backoff (up to 24 hours); on-demand refreshes are single-flight, capped at 2 per hour with a 15-minute cooldown and a 10-minute negative cache.
 - Tunable in `[external_caster]`: `max_relays_per_source`, `max_relays`, `max_subscribers_per_mount`, `relay_grace`, `relay_idle`, `str_refresh`, `str_demand_cooldown`, `str_negative_ttl`. The default of 4 relays per source suits casters with no advertised cap. For a caster that advertises a per-user cap (e.g. 3 connections), set `max_relays_per_source` to that value or lower (e.g. 2) to leave headroom.
 
-Detailed design: `docs/external-caster-relay-design.md`.
+Detailed design: the inline comments of `[external_caster]` in `config.ini.example` are the
+authoritative reference.
 
 ## Acknowledgments
 

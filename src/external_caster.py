@@ -20,7 +20,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
 import random
 import re
 import socket
@@ -33,7 +32,7 @@ from collections import deque
 from cryptography.fernet import Fernet, InvalidToken
 
 from . import config, database, forwarder
-from .logger import log_info, log_warning, log_error, log_debug
+from .logger import log_info, log_warning
 
 # 出站固定回退标识（UA 池关闭或全部冷却时使用）
 FIXED_AGENT = '2RTK NTRIP Caster'
@@ -517,7 +516,7 @@ class ExternalCasterManager:
                 seen.add(mount)
                 rows.append((mount, str_line, lat, lon))
 
-            database.replace_external_mounts(source['id'], rows, source['priority'])
+            database.replace_external_mounts(source['id'], rows)
             interval = _jitter(config.EXTERNAL_STR_REFRESH if not demand
                                else config.EXTERNAL_STR_REFRESH)
             database.update_external_fetch_state(source['id'], 0, time.time() + interval)

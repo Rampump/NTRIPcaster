@@ -5,6 +5,7 @@ config.py - 配置文件
 """
 
 import os
+import sys
 import socket
 import secrets
 import configparser
@@ -150,30 +151,6 @@ CASTER_LONGITUDE = get_config_value('caster', 'longitude', 110.277492, float)
 
 # ==================== 网络配置 ====================
 
-def get_all_network_interfaces() -> List[Tuple[str, str]]:
-    """获取所有网络接口的IP地址"""
-    interfaces = []
-    
-    try:
-        
-        hostname = socket.gethostname()
-        
-        
-        for info in socket.getaddrinfo(hostname, None):
-            family, socktype, proto, canonname, sockaddr = info
-            if family == socket.AF_INET:  # 只获取IPv4地址
-                ip = sockaddr[0]
-                if ip not in [addr[1] for addr in interfaces]:  # 避免重复
-                    interfaces.append((f"Interface-{len(interfaces)+1}", ip))
-    except Exception:
-        pass
-    
-    
-    if not any(addr[1] == '127.0.0.1' for addr in interfaces):
-        interfaces.append(("Loopback", "127.0.0.1"))
-    
-    return interfaces
-
 def get_private_ips() -> List[Tuple[str, str]]:
     """获取所有内网IP地址（仅检测实际可用的IP，不强制添加回环地址）"""
     private_ips = []
@@ -210,7 +187,7 @@ def get_private_ips() -> List[Tuple[str, str]]:
     
     return private_ips
 
-def get_display_urls(port: int, service_name: str = "服务") -> List[str]:
+def get_display_urls(port: int) -> List[str]:
     """获取用于显示的所有可访问URL"""
     urls = []
     
@@ -241,9 +218,23 @@ NTRIP_PORT = get_config_value('ntrip', 'port', 2101, int)  # NTRIP服务端口
 
 WEB_HOST = _ENV_WEB_HOST or _CFG_HOST  # Web服务监听地址
 WEB_PORT = get_config_value('web', 'port', 5757, int)      # Web服务端口
+# Web 管理界面总开关。纯转发部署（边缘节点 / 压测环境）可置 false：
+# 进程不再导入 Flask/SocketIO/psutil 的 Web 栈，空载内存与启动时间都会下降。
+# 不影响 NTRIP 数据面与数据库。
+WEB_ENABLED = _bool_setting('WEB_ENABLED', 'web', 'enabled', True)
 
 # 最大连接数
-MAX_CONNECTIONS = get_config_value('network', 'max_connections', 5000, int)
+MAX_CONNECTIONS = get_config_value('network', 'max_connections', 20000, int)
+
+# 单 IP 并发连接上限（0 = 不限制）。
+# 用途：auth_mode=upload_only 时下载端所有连接共用一个匿名占位用户名，
+# "按用户限流"失去意义，此时用本项做 IP 维度的保护。
+# full 模式下本项不生效（仍按用户限流）。
+_ENV_MAX_CONN_PER_IP = _env_int('NTRIP_MAX_CONNECTIONS_PER_IP')
+MAX_CONNECTIONS_PER_IP = (
+    _ENV_MAX_CONN_PER_IP if _ENV_MAX_CONN_PER_IP is not None
+    else get_config_value('network', 'max_connections_per_ip', 0, int)
+)
 
 # 缓冲区大小
 BUFFER_SIZE = get_config_value('network', 'buffer_size', 81920, int)      # 80KB
@@ -368,6 +359,27 @@ MAX_CONNECTIONS_PER_USER = get_config_value('ntrip', 'max_connections_per_user',
 #   False（默认，兼容旧行为）= 任一有效用户可拉取任意挂载点
 #   True                      = 仅当挂载点未绑定或绑定到本人时才允许取流
 DOWNLOAD_ENFORCE_USER_BINDING = get_config_value('ntrip', 'download_enforce_user_binding', False, bool)
+
+# —— 下载认证模式（实施计划 W0.2）——
+# full        = 上传与下载都校验用户名/密码（默认，兼容旧行为）
+# upload_only = 仅源站上传校验；下载端**不校验用户名密码**
+#               （挂载点存在性、外部可用性、限流、记账、踢人全部照旧，
+#                 跳过的只有密码验证这一步）
+# 安全语义：upload_only 下任何能连到 NTRIP 端口的人都能拉取所有挂载点数据，
+#          适用于内网 / 受控网络 / 公网差分数据开放服务，不适用于按用户计费鉴权。
+_AUTH_MODE_RAW = (
+    _env_str('NTRIP_AUTH_MODE')
+    or get_config_value('ntrip', 'auth_mode', 'full')
+    or 'full'
+).strip().lower()
+AUTH_MODE = _AUTH_MODE_RAW if _AUTH_MODE_RAW in ('full', 'upload_only') else 'full'
+
+# upload_only 模式下下载连接的占位用户名（用于记账/展示/踢人，不查库、不做密码校验）
+ANONYMOUS_DOWNLOAD_USERNAME = (
+    _env_str('NTRIP_ANONYMOUS_DOWNLOAD_USERNAME')
+    or get_config_value('ntrip', 'anonymous_download_username', 'anonymous')
+    or 'anonymous'
+)
 MOUNT_TIMEOUT = get_config_value('ntrip', 'mount_timeout', 1800, int)  # 30分钟
 CLIENT_TIMEOUT = get_config_value('ntrip', 'client_timeout', 300, int)  # 5分钟
 CONNECTION_TIMEOUT = get_config_value('ntrip', 'connection_timeout', 1800, int)  # 连接超时时间 (秒)
@@ -411,7 +423,12 @@ SENDER_THREADS = get_config_value('data_forwarding', 'sender_threads', 8, int)
 
 # 单客户端已取出但未写完的字节上限（含内核没吃下的部分）。
 # 超过即判定客户端长期追不上，丢弃积压、跳到最新数据，防止内存被慢客户端吃光。
-CLIENT_PENDING_MAX_BYTES = get_config_value('data_forwarding', 'client_pending_max_bytes', 1048576, int)
+#
+# 256KB 的来历：RTK 差分数据的有效期是秒级，积压 256KB 在 4KB/s 的流上
+# 已经是 60 秒的陈旧数据，对接收机毫无价值——留 1MB 只是让内存账更难算
+# （12,000 × 1MB 的理论上限是 12GB）。这个值必须 ≤ IO_WRITE_HIGH_WATER，
+# 否则积压会先被这里截断，慢客户端计时永远不触发（只丢数据不踢人）。
+CLIENT_PENDING_MAX_BYTES = get_config_value('data_forwarding', 'client_pending_max_bytes', 262144, int)
 
 CLIENT_HEALTH_CHECK_INTERVAL = get_config_value('data_forwarding', 'client_health_check_interval', 120, int)  # 客户端健康检查间隔（秒）
 
@@ -612,6 +629,175 @@ MEMORY_WARNING_THRESHOLD = get_config_value('performance', 'memory_warning_thres
 # 优雅关闭时等待线程退出的最长秒数，超时后强制继续（避免 docker stop 被 SIGKILL）
 SHUTDOWN_TIMEOUT = get_config_value('performance', 'shutdown_timeout', 10, int)
 
+
+# ==================== 数据面 IO 模型（epoll 改造） ====================
+# 默认值刻意是 thread：任何一次合入都必须保持"启动即等价旧行为"，
+# 切 epoll 必须是显式动作（`NTRIP_IO_MODE=epoll/auto`），回退只需改一个环境变量。
+# 设计要点：fd 单一所有权归 reactor、客户端只有一个写者（`Session.out_queue`）、
+# 业务实现（鉴权/响应/注册）由两套 IO 模式共用，不按模式分叉。
+
+def _resolve_io_mode():
+    """解析数据面 IO 模型：epoll | thread | auto。
+
+    非法值一律降级为 thread 而不是抛异常——配置写错不该让服务起不来。
+    auto 在 Linux 上取 epoll、其余平台取 thread（Windows 无 epoll）。
+    """
+    raw = (_env_str('NTRIP_IO_MODE') or get_config_value('io', 'mode', 'thread')).strip().lower()
+    if raw == 'auto':
+        return 'epoll' if sys.platform.startswith('linux') else 'thread'
+    if raw not in ('epoll', 'thread'):
+        # 不能在这里打日志：config 被 logger 依赖，会循环导入。
+        # 由 main.py 启动时比对原始值发现降级并告警。
+        return 'thread'
+    return raw
+
+
+IO_MODE = _resolve_io_mode()
+IO_MODE_RAW = (_env_str('NTRIP_IO_MODE')
+               or get_config_value('io', 'mode', 'thread')).strip().lower()
+
+# 一期固定 1：单 reactor 是本期架构前提，>1 需要 fd 分片与跨 reactor 投递，
+# 不在本期范围（见设计 §2.1.2 A2）。
+IO_REACTOR_THREADS = _env_int('NTRIP_REACTOR_THREADS') or get_config_value('io', 'reactor_threads', 1, int)
+
+# 多进程分片数（S0 只到抽象层，>1 会告警并按 1 运行）。
+# 放在这里而不是 reactor_threads，是因为它约束的是**进程**数：
+# 每 shard 一个进程、各自一个 reactor，跨 shard 靠帧总线广播（只广播给
+# `subs_mask` 命中的 shard，各 shard 本地扇出）。
+# 注意：不能按 mount 亲和切分客户端——热点单挂载点会锁死在单核，等于没分片。
+# S1 之前它是"安全阀"而不是开关。
+IO_SHARDS = max(1, _env_int('NTRIP_SHARDS')
+                or get_config_value('io', 'shards', 1, int))
+IO_EDGE_TRIGGERED = _bool_setting('NTRIP_EDGE_TRIGGERED', 'io', 'edge_triggered', False)
+IO_SELECT_TIMEOUT = _env_float('NTRIP_SELECT_TIMEOUT') or get_config_value('io', 'select_timeout', 1.0, float)
+IO_HANDSHAKE_TIMEOUT = _env_int('NTRIP_HANDSHAKE_TIMEOUT') or get_config_value('io', 'handshake_timeout', 10, int)
+IO_SOURCE_IDLE_TIMEOUT = _env_int('NTRIP_SOURCE_IDLE_TIMEOUT') or get_config_value('io', 'source_idle_timeout', 600, int)
+# 注意不是 300：CLIENT_TIMEOUT=300 是死配置且会误杀低频挂载点的正常客户端
+IO_CLIENT_IDLE_TIMEOUT = _env_int('NTRIP_CLIENT_IDLE_TIMEOUT') or get_config_value('io', 'client_idle_timeout', 600, int)
+IO_READ_BUFFER_MAX = _env_int('NTRIP_READ_BUFFER_MAX') or get_config_value('io', 'read_buffer_max', 163840, int)
+
+# 每连接内核收发缓冲（字节）。0 = 用系统默认。
+#
+# 这是"794MB 撑 12,000 连接"的关键一项：Linux 默认 tcp_rmem 中间值 128KB，
+# socket 缓冲是**内核态不可回收内存**，12,000 × 144KB ≈ 1.7GB，进程 RSS 里
+# 完全看不出来，但 OOM killer 照样动手。16KB 收 + 16KB 发 ≈ 380MB 可达。
+# 订阅者只发一个 GET 头、之后纯下行，不要为了"大吞吐"把它调大。
+IO_SOCKET_RCVBUF = (_env_int('NTRIP_SOCKET_RCVBUF')
+                    or get_config_value('io', 'socket_rcvbuf', 16384, int))
+IO_SOCKET_SNDBUF = (_env_int('NTRIP_SOCKET_SNDBUF')
+                    or get_config_value('io', 'socket_sndbuf', 16384, int))
+# 发送侧水位（与 CLIENT_PENDING_MAX_BYTES 统一到 256KB）：
+# 超 high_water 开始给慢客户端计时，宽限期后才断连；low_water 只是回落参考。
+# 两者不等时会出现"只丢数据、永不踢人"的隐性故障，改一个必须改另一个。
+IO_WRITE_HIGH_WATER = (_env_int('NTRIP_WRITE_BUFFER_HIGH_WATER')
+                       or get_config_value('io', 'write_buffer_high_water', 262144, int))
+IO_WRITE_LOW_WATER = (_env_int('NTRIP_WRITE_BUFFER_LOW_WATER')
+                      or get_config_value('io', 'write_buffer_low_water', 65536, int))
+# 慢客户端宽限期：积压超 high_water 后给多少秒追赶时间，超时才断连。
+# 不照搬 millipede 的 16KB 立即踢——RTK 接收机被踢会失锁重初始化。
+IO_SLOW_CLIENT_GRACE = (_env_int('NTRIP_SLOW_CLIENT_GRACE')
+                        or get_config_value('io', 'slow_client_grace', 30, int))
+# 兜底扇出周期（秒）：事件驱动路径之外的最后一道保险，防止尾部永久滞留
+IO_FANOUT_SWEEP_INTERVAL = (_env_float('NTRIP_FANOUT_SWEEP_INTERVAL')
+                            or get_config_value('io', 'fanout_sweep_interval', 0.1, float))
+# 发送字节记账的汇总周期（秒）。不要压到 1s：update_user_activity 目前是
+# 线性扫描，W5.4 给它加字典索引后才允许提高频率。
+# 发送字节记账汇总周期（秒）。1s 的前提是 update_user_activity 已是 O(1)
+# （W5.4 加了 connection_id 索引）；没索引时 1Hz × 12k = O(n²)，千万别调小。
+IO_STATS_INTERVAL = (_env_int('NTRIP_STATS_INTERVAL')
+                     or get_config_value('io', 'stats_interval', 1, int))
+IO_AUTH_IN_THREADPOOL = _bool_setting('NTRIP_AUTH_IN_THREADPOOL', 'io', 'auth_in_threadpool', True)
+# 匿名订阅的内联判定（epoll 专用快路径）。
+#
+# upload_only + 挂载点在线时，订阅的判定里一定不碰 SQLite，可以直接在 reactor
+# 线程里做完，省掉 提交→worker→回投 的两次线程切换。`.20` 实测：12,000 条按
+# 300/s 爬坡，走池子只能建成 7,500 条（其余 30s 超时），内联后 12,000 条全建成。
+# 关掉它就退回"全部走池子"的旧行为（留给对照实验与问题定位）。
+IO_AUTH_INLINE_ANON = _bool_setting('NTRIP_AUTH_INLINE_ANON', 'io',
+                                    'auth_inline_anon', True)
+# 认证池线程数。4 是实测够用的保守默认：
+#   * upload_only 下认证只查内存缓存，单次 ~0.3ms，4 线程 ≈ 1.3 万次/s，
+#     12k 客户端同时重连 1 秒内就能放行；
+#   * full 模式要跑 PBKDF2 万轮（~3ms/次），需要更多线程，建议显式配 8。
+# 上限受 G-B 的 Threads ≤ 15 约束：8 线程时实测总数 14，只剩 1 个余量，
+# 后续任何新增线程都会直接破门禁。
+IO_AUTH_WORKERS = _env_int('NTRIP_AUTH_WORKERS') or get_config_value('io', 'auth_workers', 4, int)
+# 认证队列上限：超过就回 503，让客户端重试。宁可拒绝一部分新连接，
+# 也不让队列无限膨胀——那会把内存和延迟一起拖垮。
+IO_AUTH_QUEUE_MAX = _env_int('NTRIP_AUTH_QUEUE_MAX') or get_config_value('io', 'auth_queue_max', 1024, int)
+IO_SHUTDOWN_GRACE = _env_int('NTRIP_SHUTDOWN_GRACE') or get_config_value('io', 'shutdown_grace', 10, int)
+
+# accept 队列深度（listen backlog）。
+#
+# 历史：2048 → 8192 → 32768。演进原因不是"怕慢"，是**怕丢**：
+#   * 2,048：12,000 客户端重连风暴时超出部分被内核丢 SYN，客户端重传到 30s
+#     超时（实测只连上 5,200 条）；
+#   * 8,192：`somaxconn` 也是 8,192 时，`TcpExtListenOverflows` 记到 30,262，
+#     服务端只建成 1,379/15,000；
+#   * 32,768：`somaxconn` / `tcp_max_syn_backlog` 同步调到 32,768 后，
+#     溢出计数 **+0**（实测 12,000 建连风暴下 `TcpExtListenOverflows` 无增长）。
+#
+# 结论：队列深度的正确取值是"远大于任何可能的瞬时涌入量"，而不是"刚好够"。
+# 队列本身不占内存（是内核里的指针数组，32768 × 8B ≈ 256KB）。
+# ⚠️ 必须同时保证 `net.core.somaxconn` ≥ 本值，否则 `listen()` 被静默 clamp，
+#    超额部分等于没有（`ntrip_reactor._setup_listener` 会告警）。
+IO_LISTEN_BACKLOG = _env_int('NTRIP_LISTEN_BACKLOG') or get_config_value('io', 'listen_backlog', 32768, int)
+
+# 写路径诊断计数器。
+#
+# 现象：扇出把一帧写进内核后立刻取消 EPOLLOUT，但下一秒数据到来时内核缓冲
+# 往往还是满的 → 立刻 EPOLLOUT → 首字节就 EAGAIN → 再挂回去。
+# thread 模式的 forwarder 有 `retry_at` 退避挡着，epoll 原来没有。
+#
+# 实测结论（12k 订阅）：92% 的首字节是 EAGAIN，但 `epoll_ctl(MOD)` 因
+# `_set_events` 早退只剩 ~66 次/秒，所以"每次空转 2 次系统调用"不成立；
+# 真正有效的是退避时**摘掉写监听**（只挡时间戳不摘 = 忙等，事件数反翻倍）。
+# 退避默认关闭：摘监听让 flush 降 58%，但转发量降 7.3%，不划算。
+#
+# 开关本身只增几个 int（每会话 4 个 × 8B × 12k ≈ 384KB），线上开着也无害；
+# 但热路径上多 4 条自增指令，追求极致时可以关掉。
+IO_STATS_WRITE_PATH = _bool_setting('NTRIP_STATS_WRITE_PATH', 'io',
+                                    'stats_write_path', True)
+
+# 写路径计数器的落盘路径。非空时装 `SIGUSR1` 钩子：
+#   `kill -USR1 <pid>` → 把 `flush_calls / write_events / first_send_blocked`
+#   等写进这个 JSON（含与上次 dump 的差值速率）。
+#
+# 为什么需要它：压测用的是 `[web] enabled = false`（排除 Flask/psutil 干扰），
+# 此时没有 `/api/system/stats`；而热点计数器又只能在进程里读。
+# keepalive / SIGUSR1 是唯一"不引入新线程、不占端口"的通道。
+# 不设（默认空）则完全不安装，热路径零开销。
+IO_STATS_DUMP_PATH = (os.environ.get('NTRIP_STATS_DUMP_PATH')
+                      or get_config_value('io', 'stats_dump_path', '', str))
+
+# ---- 写退避（W8，§9.5 实测驱动）----
+# `.20` 实测：4,000 连接稳态下 `_flush_out` 4.33 次/连接/秒，
+# 其中 92.6% 首字节就 EAGAIN（一个字节都没写出去），76.8% 由 EPOLLOUT
+# 触发。根因是 LT 语义下 EPOLLOUT 一直就绪，而内核 send buffer 的回填
+# 远慢于 1 Hz 帧率 → 高频空 send 自旋。
+#
+# `base` = 0 表示**关闭退避**，回到 W8 之前的行为（用于回退对照）。
+# `max` 必须明显小于一个 RTCM 帧周期，否则慢客户端会在退避窗口里
+# 持续积压，被 S1 秒表误判成慢客户端而断开。
+#
+# **2026-12-01 默认改为 0（关闭）**：`.20` 三轮对照（4,000@500/s）实测
+#   无退避 flush 16,095/s 转发 60.38MB；摘监听退避 flush 6,764/s（-58%）
+#   但转发 55.95MB（-7.3%）。省下的 CPU 不足以抵偿吞吐损失，且退避窗口
+#   内新帧会叠在积压上，反而把转发量拉低。代码保留，需要时用
+#   `NTRIP_WRITE_BACKOFF_BASE=0.02` 或 `[io] write_backoff_base` 打开。
+IO_WRITE_BACKOFF_BASE = float(
+    os.environ.get('NTRIP_WRITE_BACKOFF_BASE')
+    or get_config_value('io', 'write_backoff_base', 0.0, float))
+IO_WRITE_BACKOFF_MAX = float(
+    os.environ.get('NTRIP_WRITE_BACKOFF_MAX')
+    or get_config_value('io', 'write_backoff_max', 0.5, float))
+
+# 排障用：把源站读到的字节原样落盘，用于与客户端收到的内容逐帧比对。
+# 空 = 关闭（默认）。开一次只能说明现场，事后一定要删掉环境变量，
+# 否则每次源站推流都会往这个文件里追加。
+IO_DUMP_SOURCE = (os.environ.get('NTRIP_DUMP_SOURCE')
+                  or get_config_value('io', 'dump_source', '', str))
+
 def load_from_env():
     """从环境变量加载配置"""
     global NTRIP_PORT, WEB_PORT, DEBUG, DATABASE_PATH
@@ -685,22 +871,4 @@ def init_config():
     
     return True
 
-def get_config_dict():
-    """获取配置字典，用于调试"""
-    return {
-        'version': VERSION,
-        'app_name': APP_NAME,
-        'debug': DEBUG,
-        'ntrip_host': NTRIP_HOST,
-        'ntrip_port': NTRIP_PORT,
-        'web_host': WEB_HOST,
-        'web_port': WEB_PORT,
-        'max_connections': MAX_CONNECTIONS,
-        'buffer_size': BUFFER_SIZE,
-        'database_path': DATABASE_PATH,
-        'log_level': LOG_LEVEL,
-        'tcp_keepalive': TCP_KEEPALIVE,
-        'ring_buffer_size': RING_BUFFER_SIZE,
-        'rtcm_parse_interval': RTCM_PARSE_INTERVAL
-    }
     #雪碧+咖啡=不好喝~！

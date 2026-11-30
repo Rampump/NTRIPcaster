@@ -153,77 +153,6 @@ class RTCM2ParserManager:
                 self.stop_parser(mount_name)
             log_info("所有解析器已停止")
 
-    # Web模式相关方法（兼容原接口）
-    def acquire_parser(self, mount_name: str, push_callback: Optional[Callable[[Dict], None]] = None) -> Optional[Dict]:
-        """获取解析器（Web模式）"""
-        success = self.start_parser(mount_name, mode="realtime_web", push_callback=push_callback)
-        if success:
-            return self.get_result(mount_name)
-        return None
-
-    def release_parser(self, mount_name: str):
-        """释放解析器（Web模式）"""
-        self.stop_parser(mount_name)
-
-    def start_realtime_parsing(self, mount_name: str, push_callback: Optional[Callable[[Dict], None]] = None) -> bool:
-        """启动实时解析（Web模式）- 改进版：先清理前一个Web解析线程，再启动新的"""
-        with self.lock:
-            # 第一步：清理前一个Web解析线程（如果存在）
-            if self.current_web_mount and self.current_web_mount != mount_name:
-                log_info(f"检测到前一个Web解析线程 [挂载点: {self.current_web_mount}]，准备清理")
-                self._stop_web_parser_only(self.current_web_mount)
-            
-            # 第二步：如果当前挂载点已有Web解析线程，也要先停止
-            if mount_name in self.web_parsers:
-                log_info(f"当前挂载点 [挂载点: {mount_name}] 已有Web解析线程，先停止")
-                self._stop_web_parser_only(mount_name)
-            
-            # 第三步：启动新的Web解析线程
-            success = self.start_parser(mount_name, mode="realtime_web", push_callback=push_callback)
-            if success:
-                # 更新当前活跃的Web解析挂载点
-                self.current_web_mount = mount_name
-                log_info(f"Web解析线程启动成功，当前活跃挂载点: {mount_name}")
-            
-            return success
-
-    def _stop_web_parser_only(self, mount_name: str):
-        """仅停止指定挂载点的Web解析线程，不影响STR修正线程"""
-        if mount_name in self.web_parsers:
-            parser = self.web_parsers[mount_name]
-            parser.stop()
-            del self.web_parsers[mount_name]
-            
-            # 从通用字典中删除（如果存在）
-            if mount_name in self.parsers:
-                del self.parsers[mount_name]
-            
-            # 清理当前活跃挂载点标记
-            if self.current_web_mount == mount_name:
-                self.current_web_mount = None
-            
-            log_info(f"已停止Web解析线程 [挂载点: {mount_name}]，STR修正线程不受影响")
-
-    def stop_realtime_parsing(self):
-        """停止所有实时解析（Web模式）- 改进版：仅停止Web解析线程，保护STR修正线程"""
-        with self.lock:
-            # 仅停止Web解析线程，不影响STR修正线程
-            web_mounts = list(self.web_parsers.keys())
-            for mount_name in web_mounts:
-                self._stop_web_parser_only(mount_name)
-            
-            # 清理当前活跃挂载点
-            self.current_web_mount = None
-            
-            if web_mounts:
-                log_info(f"已停止所有Web解析线程 [挂载点: {', '.join(web_mounts)}]，STR修正线程继续运行")
-            else:
-                log_info("没有活跃的Web解析线程需要停止")
-
-    def update_parsing_heartbeat(self, mount_name: str):
-        """更新解析心跳（兼容原接口，暂时无需实现）"""
-        pass
-
     def get_parsed_mount_data(self, mount_name: str, limit: int = None) -> Optional[Dict]:
         """获取挂载点解析数据（兼容原接口）"""
         return self.get_result(mount_name)
@@ -250,21 +179,6 @@ class RTCM2ParserManager:
                 "web_mounts": list(self.web_parsers.keys()),
                 "str_mounts": list(self.str_parsers.keys())
             }
-
-    def is_web_parsing_active(self, mount_name: str) -> bool:
-        """检查指定挂载点是否有活跃的Web解析线程"""
-        with self.lock:
-            return mount_name in self.web_parsers
-
-    def is_str_parsing_active(self, mount_name: str) -> bool:
-        """检查指定挂载点是否有活跃的STR修正解析线程"""
-        with self.lock:
-            return mount_name in self.str_parsers
-
-    def get_current_web_mount(self) -> Optional[str]:
-        """获取当前活跃的Web解析挂载点"""
-        return self.current_web_mount
-
 
 # 全局单例管理器
 parser_manager = RTCM2ParserManager()

@@ -1,4 +1,4 @@
-# NTRIP Caster v2.3.8 Docker镜像
+# NTRIP Caster v2.4.0 Docker镜像
 # 使用多阶段构建优化镜像大小
 FROM python:3.11-slim AS builder
 
@@ -30,11 +30,11 @@ FROM python:3.11-slim AS production
 
 # 设置标签信息
 LABEL maintainer="2rtk <i@jia.im>" \
-      version="2.3.8" \
+      version="2.4.0" \
       description="High-performance NTRIP Caster with RTCM parsing" \
       org.opencontainers.image.title="NTRIP Caster" \
       org.opencontainers.image.description="High-performance NTRIP Caster with RTCM parsing" \
-      org.opencontainers.image.version="2.3.8" \
+      org.opencontainers.image.version="2.4.0" \
       org.opencontainers.image.vendor="2RTK" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/Rampump/NTRIPcaster"
@@ -48,7 +48,11 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=UTC \
     DATABASE_PATH=/app/data/2rtk.db \
     LOG_DIR=/app/logs \
-    DATA_DIR=/app/data
+    DATA_DIR=/app/data \
+    NTRIP_IO_MODE=epoll \
+    NTRIP_LISTEN_BACKLOG=32768 \
+    NTRIP_SOCKET_RCVBUF=16384 \
+    NTRIP_SOCKET_SNDBUF=16384
 
 # 安装运行时依赖
 RUN apt-get update && apt-get install -y --no-install-recommends \

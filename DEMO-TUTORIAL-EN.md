@@ -124,7 +124,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ntripcaster:2.3.6-demo
+    image: ntripcaster:2.4.0
     container_name: ntrip-caster-demo
     restart: unless-stopped
     ports:
@@ -229,7 +229,7 @@ The environment variable wins: if `DEMO_MODE` is one of `1/true/yes/on`, a confi
 
 ```bash
 curl -s http://127.0.0.1:5757/health
-# {"status":"ok","version":"2.3.7","uptime":12.3,"demo_mode":true}
+# {"status":"ok","version":"2.4.0","uptime":12.3,"demo_mode":true}
 ```
 
 Still `false`? Check in this order:

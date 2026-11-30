@@ -8,8 +8,7 @@ RTCM数据解析模块（优化版）
 import threading
 import time
 import socket
-import logging
-from typing import Dict, Optional, Callable, List, Tuple
+from typing import Dict, Optional, Callable, Tuple
 from collections import defaultdict
 
 # 第三方库导入
@@ -18,8 +17,7 @@ from pyproj import Transformer
 
 # 本地模块导入
 from . import forwarder
-from . import logger
-from .logger import log_debug, log_info, log_warning, log_error, log_critical
+from .logger import log_debug, log_info, log_warning, log_error
 
 # 国家代码映射表（2字符 -> 3字符）- ISO 3166-1 完整映射
 COUNTRY_CODE_MAP = {
@@ -573,7 +571,7 @@ class RTCMParserThread(threading.Thread):
                 return
             
             # parse_msm返回(meta, msmsats, msmcells)元组
-            meta, msmsats, msmcells = msm_result
+            meta, _, msmcells = msm_result
             
             if not msmcells:
                 return

@@ -1,6 +1,6 @@
 # NTRIP Caster Docker Installation and Usage Tutorial
 
-This tutorial will guide you through installing and deploying NTRIP Caster v2.3.8 using Docker, providing the fastest and most reliable deployment method.
+This tutorial will guide you through installing and deploying NTRIP Caster v2.4.0 using Docker, providing the fastest and most reliable deployment method.
 
 ## Table of Contents
 - [Prerequisites](#prerequisites)
@@ -68,8 +68,18 @@ docker --version
 docker run -d \
   --name ntrip-caster \
   --restart unless-stopped \
+  --ulimit nofile=65536:65536 \
+  --pids-limit 16384 \
+  --stop-timeout 25 \
+  --sysctl net.core.somaxconn=65535 \
+  --sysctl net.ipv4.tcp_max_syn_backlog=65535 \
+  --sysctl net.core.netdev_max_backlog=65535 \
   -p 2101:2101 \
   -p 5757:5757 \
+  -e NTRIP_IO_MODE=epoll \
+  -e NTRIP_LISTEN_BACKLOG=32768 \
+  -e NTRIP_SOCKET_RCVBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=16384 \
   2rtk/ntripcaster:latest
 
 # Check status
@@ -88,13 +98,25 @@ mkdir -p data/{logs,data,config}
 docker run -d \
   --name ntrip-caster \
   --restart unless-stopped \
+  --ulimit nofile=65536:65536 \
+  --pids-limit 16384 \
+  --stop-timeout 25 \
+  --sysctl net.core.somaxconn=65535 \
+  --sysctl net.ipv4.tcp_max_syn_backlog=65535 \
+  --sysctl net.core.netdev_max_backlog=65535 \
   -p 2101:2101 \
   -p 5757:5757 \
   -v $(pwd)/data/logs:/app/logs \
   -v $(pwd)/data/data:/app/data \
   -v $(pwd)/data/config:/app/config \
+  -e NTRIP_IO_MODE=epoll \
+  -e NTRIP_LISTEN_BACKLOG=32768 \
+  -e NTRIP_SOCKET_RCVBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=16384 \
   2rtk/ntripcaster:latest
 ```
+
+These runtime limits target 12000 concurrent connections. If Docker runs in rootless mode or rejects `net.*` sysctls, omit the three `--sysctl` flags and configure the same kernel parameters on the host.
 
 ### Method 3: Using Docker Compose
 ```bash
@@ -192,11 +214,21 @@ docker run -d \
 docker run -d \
   --name ntrip-caster \
   --restart unless-stopped \
+  --ulimit nofile=65536:65536 \
+  --pids-limit 16384 \
+  --stop-timeout 25 \
+  --sysctl net.core.somaxconn=65535 \
+  --sysctl net.ipv4.tcp_max_syn_backlog=65535 \
+  --sysctl net.core.netdev_max_backlog=65535 \
   -p 2101:2101 \
   -p 5757:5757 \
   -e NTRIP_PORT=2101 \
   -e WEB_PORT=5757 \
   -e DEBUG_MODE=false \
+  -e NTRIP_IO_MODE=epoll \
+  -e NTRIP_LISTEN_BACKLOG=32768 \
+  -e NTRIP_SOCKET_RCVBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=16384 \
   -v $(pwd)/data/logs:/app/logs \
   -v $(pwd)/data/data:/app/data \
   -v $(pwd)/data/config:/app/config \
@@ -492,6 +524,6 @@ If you encounter problems during use, you can:
 
 ---
 
-**Version Information:** NTRIP Caster v2.3.8  
+**Version Information:** NTRIP Caster v2.4.0
 **Update Time:** August 2025  
 **Author:** i@jia.im
