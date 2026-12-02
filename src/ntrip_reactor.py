@@ -857,6 +857,23 @@ class EpollNTRIPCaster:
                 mount_name = name.decode('utf-8', 'replace')
                 reason = bytes(rest).decode('utf-8', 'replace') or 'kicked_by_admin'
                 self._do_mount_kick(mount_name, reason)
+            elif kind == ntrip_bus.KIND_USERS_REQ:
+                # master 的 Web 要看"谁在线"：客户端按四元组散在各 shard，
+                # 所以每个 shard 都要回自己那一份（master 按 shard 分桶合并）。
+                try:
+                    req = int(bytes(payload).decode('ascii') or 0)
+                except (ValueError, AttributeError):
+                    continue
+                self._reply_users(req)
+            elif kind == ntrip_bus.KIND_USER_KICK:
+                # 改口令/删用户之后旧会话必须立刻失效：只有持有客户端 socket
+                # 的 shard 能真断。master 的 forwarder 是空的，踢不动。
+                name, rest = ntrip_bus.split_name(payload)
+                if not name:
+                    continue
+                username = name.decode('utf-8', 'replace')
+                reason = bytes(rest).decode('utf-8', 'replace') or 'user_kicked'
+                self._do_user_kick(username, reason)
             elif kind == ntrip_bus.KIND_SHUTDOWN:
                 log_system_event("收到总线停机信号，reactor 准备退出")
                 self.stop()
@@ -2751,6 +2768,86 @@ class EpollNTRIPCaster:
             out.append(detail)
         return out
 
+    # ==================== 在线连接快照（S3 控制面） ====================
+
+    def _user_rows(self):
+        """本 shard 的在线连接快照，紧凑数组（见 `ntrip_bus.USER_ROW_FIELDS`）。
+
+        只在 master 发 `USERS_REQ` 时调用（默认 5 秒一次），所以这里 O(n)
+        遍历 + 逐条拷贝是可以接受的；千万不要把它挂到每秒的 STATS 上——
+        12,000 连接时那是每秒钟 12,000 次 dict 拷贝 + 1.7MB JSON。
+
+        `user_agent` / `protocol_version` 刻意不传：前端与 `/api/connections`
+        都不读它们，省下约 30% 体积（每行 190B → 140B）。
+        """
+        try:
+            cm = connection.get_connection_manager()
+            snapshot = cm.get_online_users()
+        except Exception as exc:
+            log_debug(f"读取在线连接快照失败: {exc}")
+            return [], False
+
+        rows = []
+        truncated = False
+        limit = ntrip_bus.USERS_MAX_ROWS
+        for username, conns in snapshot.items():
+            for c in conns:
+                rows.append([
+                    c.get('connection_id') or '',
+                    username,
+                    c.get('mount_name') or '',
+                    c.get('ip_address') or '',
+                    round(float(c.get('connect_time') or 0.0), 3),
+                    c.get('connect_datetime') or '',
+                    round(float(c.get('last_activity') or 0.0), 3),
+                    int(c.get('bytes_sent') or 0),
+                    bool(c.get('closed')),
+                ])
+                if len(rows) >= limit:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        return rows, truncated
+
+    @staticmethod
+    def _split_user_rows(rows):
+        """按估算体积切帧，保证每帧都远小于 dgram 上限。
+
+        不能用 `len(json.dumps(rows))` 去精确切（那等于把序列化做两遍），
+        也不用固定行数（用户名/IP 长度是可变的，300 行可能 40KB 也可能 90KB，
+        后者会被 `recv` 截断成坏帧，表现是"面板随机少一批连接"）。
+        """
+        budget = ntrip_bus.USERS_FRAME_BYTES
+        chunks = []
+        cur = []
+        size = 0
+        for row in rows:
+            # 64 = 引号/逗号/方括号 + 三个数字字段 + 布尔值的保守上界
+            est = 64 + sum(len(str(row[i])) for i in (0, 1, 2, 3, 5))
+            if cur and size + est > budget:
+                chunks.append(cur)
+                cur = []
+                size = 0
+            cur.append(row)
+            size += est
+        if cur:
+            chunks.append(cur)
+        return chunks or [[]]
+
+    def _reply_users(self, req: int) -> None:
+        """回一份在线连接快照给 master（分帧）。"""
+        bus = self._bus
+        if bus is None:
+            return
+        rows, truncated = self._user_rows()
+        chunks = self._split_user_rows(rows)
+        total = len(chunks)
+        for part, chunk in enumerate(chunks):
+            bus.publish_users_rep(req, part, total, chunk, truncated)
+        log_debug(f"已回传在线连接快照 {len(rows)} 条（{total} 帧，"
+                  f"req={req}{'，已截断' if truncated else ''}）")
+
     def _external_rows(self) -> list:
         """外部 relay 的融合行（只传 Web 要显示的字段）。
 
@@ -2837,6 +2934,34 @@ class EpollNTRIPCaster:
             self._release_session(sess, reason=reason)
         if targets:
             log_info(f"挂载点 {mount} 已下线，断开本 shard 的 {len(targets)} 条订阅")
+        return len(targets)
+
+    def _do_user_kick(self, username: str, reason: str = 'user_kicked') -> int:
+        """踢掉本 shard 上该账号的全部订阅（Web 改口令/删用户后让旧会话失效）。
+
+        故意走 `_release_session` 而不是 `forwarder.force_disconnect_user`：
+        后者是为 thread 模式写的，在 epoll 下要经过 close hook 绕一圈回到
+        本线程；这里本来就在 reactor 里，直接按会话释放最干净，也符合
+        "fd 只有 reactor 能 close"这条硬约束。
+
+        **必须挡住匿名占位用户名**：`upload_only` 下所有下载连接共用一个
+        用户名（默认 `anonymous`），照字面踢就是把全站订阅一次清空。
+        """
+        anon = str(getattr(config, 'ANONYMOUS_DOWNLOAD_USERNAME', 'anonymous')
+                   or 'anonymous')
+        if username == anon:
+            log_warning(f"拒绝按占位用户名 {username} 踢人："
+                        f"upload_only 下那代表全部匿名订阅")
+            return 0
+
+        targets = [s for s in self._sessions.values()
+                   if s.role == 'client' and s.username == username]
+        for sess in targets:
+            self.kicked += 1
+            self._release_session(sess, reason=reason)
+        if targets:
+            log_info(f"已踢下线用户 {username} 的 {len(targets)} 条连接"
+                     f"（{reason}）")
         return len(targets)
 
     def _process_dead_buffers(self, now: float):

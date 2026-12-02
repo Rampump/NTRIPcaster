@@ -42,6 +42,23 @@ payload 布局（名字一律 utf-8 + `\\0` 结尾，挂载点名不含 `\\0`）
     TAP_ON     name\0（master → 各 shard：把这个挂载点的字节流回传一份）
     TAP_OFF    name\0（master → 各 shard：停止回传）
     MOUNT_KICK name\0reason（master → 各 shard：强制断开该挂载点）
+    USERS_REQ  req（master → 各 shard：回一份在线连接快照，req 是十进制序号）
+    USERS_REP  JSON（shard → master：{req, part, parts, rows[, truncated]}）
+    USER_KICK  name\0reason（master → 各 shard：踢掉该账号的全部连接）
+
+## 为什么用户明细是"按需全量快照"而不是"连接事件流"
+
+连接表也可以用 `conn_open`/`conn_close` 增量同步，稳态更省，但总线是
+`SOCK_DGRAM`：**丢一帧 = 表永久漂移**（这条连接在 master 上永远在线），
+而"补一次全量"这套自愈逻辑带来的复杂度不比全量本身低。这里选全量：
+
+* shard 每 `[io] user_sync_interval`（默认 5s）回一次整份快照，master
+  **整体替换**该 shard 的桶，丢帧下一轮自动纠正，没有任何补偿代码；
+* 12,000 连接 = 约 1.7MB / 5s ≈ 340KB/s，master 侧 JSON 解码约 1~2% 单核；
+* 分帧用 `part`/`parts`，**收齐才替换**，不会让 Web 闪一版半张表。
+
+`[io] user_sync_interval = 0` 关掉这条通道（大连接站点想省这点 CPU 时用），
+代价是分片下面板只显示账号数。
 
 ## 两条纪律
 
@@ -63,7 +80,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 __all__ = [
     'KIND_DATA', 'KIND_MOUNT_ON', 'KIND_MOUNT_OFF', 'KIND_SNAP',
     'KIND_STATS', 'KIND_SHUTDOWN', 'KIND_TAP_ON', 'KIND_TAP_OFF',
-    'KIND_MOUNT_KICK', 'KIND_NAMES',
+    'KIND_MOUNT_KICK', 'KIND_USERS_REQ', 'KIND_USERS_REP', 'KIND_USER_KICK',
+    'KIND_NAMES',
     'Bus', 'encode_frame', 'decode_frame', 'split_name',
     'bus_available', 'bus_namespace',
     'probe_slots', 'reap_orphan_shards',
@@ -88,6 +106,12 @@ KIND_TAP_ON = 6
 KIND_TAP_OFF = 7
 #: master -> shard：强制断开该挂载点的源站与全部订阅（Web 删除/改挂载点配置）
 KIND_MOUNT_KICK = 8
+#: master -> shard：把当前在线连接明细回一份给 master（Web 用户/连接面板用）
+KIND_USERS_REQ = 9
+#: shard -> master：上面那条请求的应答（分帧）
+KIND_USERS_REP = 10
+#: master -> shard：踢掉某个账号的全部连接（Web 改口令/删用户后让旧会话失效）
+KIND_USER_KICK = 11
 
 KIND_NAMES = {
     KIND_DATA: 'data',
@@ -99,10 +123,30 @@ KIND_NAMES = {
     KIND_TAP_ON: 'tap_on',
     KIND_TAP_OFF: 'tap_off',
     KIND_MOUNT_KICK: 'mount_kick',
+    KIND_USERS_REQ: 'users_req',
+    KIND_USERS_REP: 'users_rep',
+    KIND_USER_KICK: 'user_kick',
 }
 
 #: master 进程在总线上的逻辑下标（子进程是 0..shards-1）
 MASTER_IDX = 0xFF
+
+#: 用户快照里一行的字段顺序（紧凑数组，见 `publish_users_rep`）。
+#: 这是收发两侧共用的**协议契约**：改这里就必须同时改 `RemoteUserTable._to_dict`。
+USER_ROW_FIELDS = (
+    'connection_id', 'username', 'mount_name', 'ip_address',
+    'connect_time', 'connect_datetime', 'last_activity', 'bytes_sent', 'closed',
+)
+
+#: 单帧用户快照的目标字节上限。必须远小于 `MAX_DGRAM`：`recv()` 读超长
+#: dgram 会被**静默截断**，`decode_frame` 判长度不符后整帧丢弃，
+#: 现象是"面板随机少一批连接"，比整张表空更难查。
+USERS_FRAME_BYTES = 44 * 1024
+
+#: 单个 shard 一次快照最多带多少条连接。12,000 × 4 shard 也用不到这个数；
+#: 设上限是为了让"某个进程突然报 200 万条"变成一个可观测的 `truncated`
+#: 标记，而不是把 master 的内存吃光。收发两侧共用。
+USERS_MAX_ROWS = 50000
 
 
 def bus_available() -> bool:
@@ -500,6 +544,36 @@ class Bus:
                              seq_for=('tap', mount),
                              broadcast=False,
                              sender=MASTER_IDX)
+
+    # ---------------- 在线连接快照（S3 控制面） ----------------
+
+    def publish_users_req(self, req: int) -> int:
+        """master → 所有 shard：回一份在线连接快照。
+
+        广播给全部 shard 而不是只发 pin：客户端按四元组哈希散在所有 shard 上，
+        "谁有连接"与"谁有源站"是两回事。控制帧频率（默认 5s 一次），
+        N-1 次 sendto 的代价可以忽略。
+        """
+        return self._publish(KIND_USERS_REQ, str(int(req)).encode('ascii'),
+                             broadcast=True)
+
+    def publish_users_rep(self, req: int, part: int, parts: int, rows,
+                          truncated: bool = False) -> int:
+        """shard → master：在线连接快照的一个分片。
+
+        `rows` 是**紧凑数组**而不是字典（每行省掉 9 个键名，12,000 行少
+        约 1MB）：`[cid, user, mount, ip, connect_time, connect_datetime,
+        last_activity, bytes_sent, closed]`。字段含义由
+        `cluster_view.RemoteUserTable` 负责还原，总线只管搬。
+
+        只发 master（`broadcast=False`）：别的 shard 不关心别人有几个连接。
+        """
+        doc = {'req': int(req), 'part': int(part), 'parts': int(parts),
+               'rows': rows}
+        if truncated:
+            doc['truncated'] = 1
+        payload = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+        return self._publish(KIND_USERS_REP, payload, broadcast=False)
 
     def publish_shutdown(self) -> int:
         # master 也要收到：它自己不看总线的停机帧，但多一条无害，

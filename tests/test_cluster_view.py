@@ -169,7 +169,12 @@ check('缺 STR 的挂载点用默认模板补齐',
 sig = view.get_online_signature()
 check('get_online_signature 返回 (名字元组, 用户签名)',
       isinstance(sig, tuple) and len(sig) == 2 and 'NEW' in sig[0], str(sig))
-check('分片下没有逐连接明细（空表而不是假记录）', view.get_online_users() == {})
+# S3 之后用户明细走 `RemoteUserTable`（shard 周期回传快照），不再恒为空。
+# 这里还没有任何快照，所以仍应是空表 —— 但**原因**变了：不是"不支持"，
+# 而是"这一轮还没拉"。真实的合并/过期语义由 test_shard_users.py 覆盖。
+check('没有快照时不返回假记录', view.get_online_users() == {})
+check('未知账号的连接数是 0（不是 None，前端直接拿去做算术）',
+      view.get_user_connection_count('nobody') == 0)
 check('prune 是 no-op（master 没有连接可清）',
       view.prune_stale_connections('test') == 0)
 

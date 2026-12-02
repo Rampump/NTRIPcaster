@@ -149,9 +149,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-def http(url, data=None, cookie=None, headers=None, timeout=10):
+def http(url, data=None, cookie=None, headers=None, timeout=10, method=None):
     """极简 HTTP 客户端（避免依赖 requests）。返回 (status, body, set_cookies)"""
-    req = urllib.request.Request(url, data=data, method='POST' if data else 'GET')
+    req = urllib.request.Request(
+        url, data=data, method=method or ('POST' if data else 'GET'))
     req.add_header('User-Agent', 'view-test')
     if headers:
         for k, v in headers.items():
@@ -243,6 +244,9 @@ def main():
         return False
 
     source = None
+    sub = None
+    stop_push = threading.Event()
+    stop_recv = threading.Event()
     try:
         check('NTRIP 端口已监听', wait_tcp(port), '')
         check('Web 端口已监听', wait_tcp(web_port), '')
@@ -257,7 +261,6 @@ def main():
         check('源站握手成功（200）', b'200' in head, head[:60].decode('latin1'))
 
         frame = rtcm1005()
-        stop_push = threading.Event()
 
         def push():
             while not stop_push.is_set():
@@ -268,6 +271,28 @@ def main():
                 stop_push.wait(0.2)
 
         threading.Thread(target=push, daemon=True).start()
+
+        # ---- 一个真实订阅端：在线用户明细要有东西可显示 ----
+        # S3 之后 master 的用户表来自 shard 周期回传的连接快照，没有客户端
+        # 连接时空表是"正确"的，所以必须真连一个订阅才验得出来。
+        sub = socket.create_connection(('127.0.0.1', port), timeout=5)
+        sub.sendall((f"GET /{MOUNT} HTTP/1.0\r\n"
+                     f"Authorization: Basic {cred}\r\n"
+                     f"User-Agent: RTK-RECEIVER\r\n\r\n").encode())
+        sub.settimeout(10)
+        sub_head = sub.recv(128)
+        check('订阅端握手成功（200）', b'200' in sub_head,
+              sub_head[:60].decode('latin1', 'replace'))
+
+        def drain_sub():
+            while not stop_recv.is_set():
+                try:
+                    if not sub.recv(4096):
+                        return
+                except (socket.timeout, OSError):
+                    return
+
+        threading.Thread(target=drain_sub, daemon=True).start()
         time.sleep(2.0)   # 让 shard 至少上报一轮明细
 
         # ---- 登录 Web ----
@@ -372,6 +397,70 @@ def main():
               parsed.get('station_id') is not None or parsed.get('id') is not None,
               f"station_id={parsed.get('station_id')}")
 
+        # ---- 4b. 在线用户明细（S3 跨进程连接表）----
+        # 快照默认 5 秒一轮，等两轮再断言：一轮可能正好卡在"刚发出请求"的瞬间。
+        conn_payload = {}
+        user_payload = {}
+        for _ in range(10):
+            time.sleep(1.0)
+            _s, body, _sc = http(f'{base}/api/connections', cookie=cookie_header())
+            _absorb(jar, _sc)
+            try:
+                conn_payload = json.loads(body)
+            except Exception:
+                conn_payload = {}
+            if (conn_payload.get('count') or 0) > 0:
+                break
+        check('/api/connections 在分片下有数据（不再是空白页）',
+              (conn_payload.get('count') or 0) >= 1, str(conn_payload)[:160])
+        conns = (conn_payload.get('users') or {}).get('viewuser') or []
+        check('明细里能看到订阅账号的连接', bool(conns), str(conn_payload)[:160])
+        if conns:
+            check('明细带挂载点与来源 IP',
+                  conns[0].get('mount_name') == MOUNT
+                  and conns[0].get('ip_address') == '127.0.0.1',
+                  str(conns[0])[:140])
+            check('明细带排查用的 short_id / idle_seconds',
+                  bool(conns[0].get('short_id'))
+                  and conns[0].get('idle_seconds') is not None,
+                  str(sorted(conns[0])))
+
+        status, body, _sc = http(f'{base}/api/users', cookie=cookie_header())
+        _absorb(jar, _sc)
+        try:
+            user_payload = json.loads(body)
+        except Exception:
+            user_payload = []
+        row = next((u for u in (user_payload or [])
+                    if u.get('username') == 'viewuser'), {})
+        check('/api/users 里这个账号显示在线且连接数正确',
+              row.get('online') is True and (row.get('connection_count') or 0) >= 1,
+              str(row)[:160])
+
+        # ---- 4c. 改口令必须踢掉旧会话（分片下走 USER_KICK 广播）----
+        _s, body, _sc = http(
+            f'{base}/api/users/viewuser',
+            data=json.dumps({'password': 'vp12345'}).encode(),
+            cookie=cookie_header(),
+            headers={'Content-Type': 'application/json'}, method='PUT')
+        check('改口令接口成功（PUT /api/users/<name>）', _s == 200,
+              f'{_s} {body[:120]}')
+        # 真正的踢人验证：订阅端必须被服务端断开（recv 返回空 / 连接错误）
+        gone = False
+        for _ in range(20):
+            time.sleep(0.5)
+            try:
+                if not sub.recv(4096):
+                    gone = True
+                    break
+            except socket.timeout:
+                continue
+            except OSError:
+                gone = True
+                break
+        check('改口令后旧订阅被断开（分片下踢人不再是 no-op）', gone,
+              '订阅端仍然可读')
+
         # ---- 5. 停解析后 TAP 必须收回（否则 master 一直在抄字节）----
         http(f'{base}/api/mount/rtcm-parse/stop', data=b'{}',
              cookie=cookie_header(),
@@ -395,11 +484,14 @@ def main():
               [l for l in log_text.splitlines() if '回传' in l][-3:])
 
     finally:
-        try:
-            if source is not None:
-                source.close()
-        except OSError:
-            pass
+        stop_push.set()
+        stop_recv.set()
+        for sock in (source, sub):
+            try:
+                if sock is not None:
+                    sock.close()
+            except OSError:
+                pass
         proc.send_signal(subprocess.signal.SIGTERM)
         try:
             proc.wait(timeout=15)

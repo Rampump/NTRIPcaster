@@ -482,6 +482,11 @@ class ServiceManager:
                 from src import cluster_view as _cv
                 _mt = _cv.get_mount_table()
                 _cv_stats = _mt.stats() if _mt is not None else None
+                if _cv_stats is not None:
+                    # 在线连接表（S3）：connections 对不上"在线连接"卡片，
+                    # 就是用户快照通道没跑起来（或 user_sync_interval=0）。
+                    _ut = _cv.get_user_table()
+                    _cv_stats['users_table'] = _ut.stats() if _ut is not None else None
             except Exception:
                 _cv_stats = None
 

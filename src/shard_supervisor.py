@@ -422,9 +422,16 @@ class ShardSupervisor:
         self.stats = ShardStatsProxy(self.shards)
         #: master 侧挂载点明细表（`start_stats_reader` 里建，fork 之后）
         self.mount_table = None
+        #: master 侧在线连接表（S3 控制面，同上）
+        self.user_table = None
         #: 已向 shard 声明的 tap 集合
         self._taps_active: set = set()
         self._taps_next = 0.0
+        #: 在线连接快照的请求序号与下次发送时刻
+        self._users_req = 0
+        self._users_next = 0.0
+        #: 最近一次快照的统计（给 `/api/system/stats` 的自检字段用）
+        self._users_last = {}
         self.bus: Optional[ntrip_bus.Bus] = None
         self._reader_thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -565,11 +572,28 @@ class ShardSupervisor:
         from . import cluster_view
         from . import ntrip_bus as _bus
         self.mount_table = cluster_view.init_mount_table()
+        # 在线连接表：`[io] user_sync_interval = 0` 时不建通道，
+        # Web 的用户面板退化为只显示账号数（其余一切照常）。
+        self.user_table = cluster_view.get_user_table()
+        if not self._user_sync_interval():
+            self.user_table = None
+            log_warning('分片下在线用户明细已关闭（[io] user_sync_interval=0），'
+                        'Web 只显示账号数')
         # Web 删除/重命名挂载点时，master 只能把"断开"下发到各 shard：
         # 源站的 socket 在某个 shard 的 reactor 里，master 这边没有连接可断。
         cluster_view.set_kick_hook(
             lambda mount, reason: self.bus.publish_control(
                 _bus.KIND_MOUNT_KICK, mount, reason))
+        # 踢账号同理：客户端 socket 在某个 shard 的 reactor 里，master 的
+        # forwarder 是空的。不广播的话，Web 改了口令但旧会话照样收数据。
+        # 返回值固定 0：这里只能报告"广播了几份"，冒充"踢掉几条连接"会让
+        # 调用方（日志/接口）显示一个永远对不上的数字 —— 准确条数在下一个
+        # 用户快照里自然出现。
+        def _kick_user(username, reason='user_kicked'):
+            self.bus.publish_control(_bus.KIND_USER_KICK, username, reason)
+            return 0
+
+        cluster_view.set_user_kick_hook(_kick_user)
         self._taps_active: set = set()
         self._taps_next = 0.0
         self._reader_thread = threading.Thread(
@@ -595,11 +619,12 @@ class ShardSupervisor:
             except Exception:
                 time.sleep(0.2)
                 continue
-            if not frames:
-                # 没有自己的 socket 事件循环，只能轮询；100ms 的代价在
-                # master 侧可以忽略（它不承担数据面）
-                time.sleep(0.1)
-                continue
+            # 没有自己的 socket 事件循环，只能轮询；100ms 的代价在
+            # master 侧可以忽略（它不承担数据面）。注意 sleep 放在**循环末尾**：
+            # `_sync_taps` / `_sync_users` 必须无条件每轮跑到。写在
+            # `if not frames: continue` 之后的话，总线一安静（shard 全挂、
+            # 刚启动还没起）这两条自愈路径就一起停摆 —— 而"总线安静"
+            # 恰恰是最需要重新对齐的时刻。
             for kind, _shard, _seq, payload, _mount in frames:
                 if kind == ntrip_bus.KIND_DATA:
                     # 只有被 tap 的挂载点才会走到这里（master 平时收不到 DATA）。
@@ -637,8 +662,61 @@ class ShardSupervisor:
                     raw = bytes(payload)
                     apply_snap([n.decode('utf-8', 'replace')
                                 for n in raw.split(b'\n') if n])
+                elif kind == _bus.KIND_USERS_REP and self.user_table is not None:
+                    # 帧头的 shard 字段就是发送者下标（shard 发 REP 时没改 sender）
+                    try:
+                        doc = json.loads(bytes(payload).decode('utf-8'))
+                    except Exception:
+                        continue
+                    if self.user_table.apply_reply(_shard, doc):
+                        self._users_last = self.user_table.stats()
 
             self._sync_taps()
+            self._sync_users()
+            if not frames:
+                time.sleep(0.1)
+
+    @staticmethod
+    def _user_sync_interval() -> float:
+        """在线连接快照的同步周期（秒）。0 = 关闭这条通道。"""
+        try:
+            value = float(getattr(config, 'IO_USER_SYNC_INTERVAL', 5.0))
+        except (TypeError, ValueError):
+            value = 5.0
+        return max(0.0, value)
+
+    def _sync_users(self) -> None:
+        """每秒调一次：到点了就向各 shard 要一份在线连接快照。
+
+        为什么是"轮询全量"而不是"连接事件增量"：总线是 `SOCK_DGRAM`，
+        增量丢一帧就是"这条连接在 master 上永远在线"，还得再写一套补偿；
+        全量丢一帧只是这一轮不更新，下一轮自动纠正。12,000 连接约
+        340KB/s、master 侧 1~2% 单核，换掉一整套一致性逻辑是划算的。
+
+        频率刻意压到 5 秒（不是 1 秒）：Web 的在线用户面板本身也是 3 秒一轮
+        全量推送，再快没有观察者。
+        """
+        bus = self.bus
+        if bus is None or self.user_table is None:
+            return
+        interval = self._user_sync_interval()
+        if interval <= 0:
+            return
+        now = time.time()
+        if now < self._users_next:
+            return
+        # 表还空着时用 1 秒的节奏：冷启动、刚打开面板、客户端刚连上这几种
+        # 情况下，没人愿意等 5 秒才看到第一行。表非空后回到配置的周期。
+        # 空表时一帧只有几十字节，1 Hz 的成本可以忽略；12,000 连接时表不空，
+        # 不会走到这个分支。
+        try:
+            if self.user_table.count() == 0:
+                interval = min(interval, 1.0)
+        except Exception:
+            pass
+        self._users_next = now + interval
+        self._users_req += 1
+        bus.publish_users_req(self._users_req)
 
     def _sync_taps(self) -> None:
         """把"master 本地谁在订阅解析"同步成各 shard 的 TAP 集合。
@@ -716,6 +794,16 @@ class ShardSupervisor:
             if done == 0:
                 continue
             del self.children[idx]
+            # 该 shard 的明细/连接桶立刻作废：靠 STALE_AFTER 也能自愈，但
+            # 那是 6s（明细）/20s（连接），这期间 Web 会显示一个已经死掉的
+            # 进程的连接。重启后 idx 复用、新快照整桶覆盖，不会残留脏数据。
+            for table in (self.mount_table, self.user_table):
+                drop = getattr(table, 'drop_shard', None)
+                if drop is not None:
+                    try:
+                        drop(idx)
+                    except Exception:
+                        pass
             if self._stop.is_set():
                 continue
             alive_for = now - self._forked_at[idx]
@@ -823,4 +911,6 @@ class ShardSupervisor:
             'namespace': self.namespace,
             'children': dict(self.children),
             'restarts': list(self._restarts),
+            'users': dict(self._users_last),
+            'user_sync_interval': self._user_sync_interval(),
         }

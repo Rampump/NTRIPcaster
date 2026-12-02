@@ -303,6 +303,20 @@ class WebManager:
             return view
         return connection.get_connection_manager()
 
+    def _kick_user(self, username: str) -> None:
+        """让某账号的全部会话立刻失效（改口令 / 删用户时）。
+
+        单进程踢本进程的真实连接；分片下 `_cm()` 是 `ShardMountView`，
+        由它把指令广播到各 shard —— 那里才有客户端 socket。
+        分片下**不能**只调 `forwarder.force_disconnect_user`：master 的
+        forwarder 里一条客户端都没有，改了口令的接收机还会用旧会话继续收。
+        """
+        view = cluster_view.get_mount_view()
+        if view is not None:
+            view.force_disconnect_user(username)
+            return
+        forwarder.force_disconnect_user(username)
+
     def _external_rows(self):
         """外部 relay 的融合行：单进程读本进程的 relay，分片读 pin 上报的。"""
         view = cluster_view.get_mount_view()
@@ -1165,12 +1179,14 @@ class WebManager:
                         'connections': cm.list_user_connections(target),
                         'max_per_user': config.MAX_CONNECTIONS_PER_USER,
                     })
-                with cm.user_lock:
-                    names = list(cm.online_users.keys())
+                # 不要用 `cm.user_lock` / `cm.online_users`：分片下 `cm` 是
+                # `cluster_view.ShardMountView`，它没有这两个私有属性，
+                # 这条路由会 500，而单进程下永远测不出来。
+                online = cm.get_online_users()
                 return jsonify({
-                    'count': sum(len(cm.online_users.get(n) or []) for n in names),
+                    'count': sum(len(v or ()) for v in online.values()),
                     'max_per_user': config.MAX_CONNECTIONS_PER_USER,
-                    'users': {n: cm.list_user_connections(n) for n in names},
+                    'users': {n: cm.list_user_connections(n) for n in online},
                 })
             except Exception as e:
                 log_error(f"获取连接明细失败: {e}")
@@ -1270,7 +1286,7 @@ class WebManager:
                         # 先清一遍幽灵记录，否则没有 live client 的残留永远踢不掉。
                         self._cm().prune_stale_connections(
                             reason_tag='user-update')
-                        forwarder.force_disconnect_user(username)
+                        self._kick_user(username)
 
                         # password=None 表示保留原口令
                         success, message = self.db_manager.update_user(
@@ -1298,7 +1314,7 @@ class WebManager:
                     # 强制下线用户（先清幽灵记录，再踢真实连接）
                     self._cm().prune_stale_connections(
                         reason_tag='user-delete')
-                    forwarder.force_disconnect_user(username)
+                    self._kick_user(username)
                     success, result = self.db_manager.delete_user(username)
                     if success:
                         return jsonify({'message': f'用户 {result} 删除成功'})

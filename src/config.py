@@ -701,6 +701,23 @@ IO_BUS_RCVBUF = (_env_int('NTRIP_BUS_RCVBUF')
 IO_BUS_BATCH = (_env_int('NTRIP_BUS_BATCH')
                 or get_config_value('io', 'bus_batch', 64, int))
 
+# 分片下 master 多久拉一次"在线连接快照"（秒）。0 = 关闭。
+#
+# 分片后客户端散在各 shard 上，master 没有连接表，Web 的「在线用户明细」
+# （每个账号的 IP / 挂载点 / 连接列表）只能靠 shard 回传。这里选**周期全量**
+# 而不是增量事件：dgram 总线丢一帧，增量方案就是"这条连接永远在线"，
+# 而全量只是这一轮不更新，5 秒后自动纠正。
+#
+# 代价：12,000 连接约 1.7MB/次 ≈ 340KB/s，master 侧 JSON 解码 1~2% 单核。
+# 嫌贵就调大（面板更滞后）或设 0（面板只显示账号数）。
+# 注意必须用 `is not None` 判断：0 是合法值，`or` 会把它吞成默认值。
+_env_user_sync = _env_float('NTRIP_USER_SYNC_INTERVAL')
+IO_USER_SYNC_INTERVAL = (_env_user_sync if _env_user_sync is not None
+                         else get_config_value('io', 'user_sync_interval', 5.0, float))
+if IO_USER_SYNC_INTERVAL is None:
+    IO_USER_SYNC_INTERVAL = 5.0
+IO_USER_SYNC_INTERVAL = max(0.0, float(IO_USER_SYNC_INTERVAL))
+
 IO_EDGE_TRIGGERED = _bool_setting('NTRIP_EDGE_TRIGGERED', 'io', 'edge_triggered', False)
 IO_SELECT_TIMEOUT = _env_float('NTRIP_SELECT_TIMEOUT') or get_config_value('io', 'select_timeout', 1.0, float)
 IO_HANDSHAKE_TIMEOUT = _env_int('NTRIP_HANDSHAKE_TIMEOUT') or get_config_value('io', 'handshake_timeout', 10, int)

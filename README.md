@@ -121,9 +121,14 @@ shard 1..N-1 listener + fan-out                        <- source frames arrive o
   and external mounts are reported by the shard that owns the source. Live RTCM decoding is
   **opt-in per view** — the master asks that shard to tap the stream only while the panel is
   open, so an unopened panel costs nothing.
-* Known limitation: the per-connection user list (each account's IP and connection list) is still
-  missing in sharded mode, because there is no cross-process connection table yet; only the
-  account count is shown.
+* The online user list is a **periodic full snapshot**: every shard ships its whole connection
+  table every `[io] user_sync_interval` (default 5 s) and the master replaces that shard's bucket
+  wholesale. Incremental open/close events would be cheaper, but one dropped datagram would leave
+  a connection "online forever"; a dropped snapshot only means one stale round. Set the interval
+  to `0` to switch the channel off (the panels then show account counts only).
+* Kicking a user (password change / account deletion) is broadcast as a control frame, so the
+  shard holding those sockets really closes them — otherwise a receiver could keep streaming with
+  its old session after its password was changed.
 
 ## External Caster Relay (optional)
 
