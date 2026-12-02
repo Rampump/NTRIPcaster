@@ -45,6 +45,15 @@ payload 布局（名字一律 utf-8 + `\\0` 结尾，挂载点名不含 `\\0`）
     USERS_REQ  req（master → 各 shard：回一份在线连接快照，req 是十进制序号）
     USERS_REP  JSON（shard → master：{req, part, parts, rows[, truncated]}）
     USER_KICK  name\0reason（master → 各 shard：踢掉该账号的全部连接）
+    STR        JSON（master → 各 shard：{epoch, part, parts, rows: [[name,line]]}）
+    STR_REQ    空（shard → master：请求当前 STR 表，重启后立刻补齐）
+
+## 为什么 STR 表必须走总线
+
+`build_sourcetable_content()` 读的是**本进程**的在线挂载点表。分片下客户端
+按 SO_REUSEPORT 随机落 shard，只有持有源站的那个进程知道 STR 行，其余
+N-1 个只能回 CAS+NET —— 现象是"客户端能连上、也能拉流，但 SOURCETABLE
+里一个 STR 都没有"，而 Web 上挂载点明明在线（那条信息走的是集群视图）。
 
 ## 为什么用户明细是"按需全量快照"而不是"连接事件流"
 
@@ -81,7 +90,9 @@ __all__ = [
     'KIND_DATA', 'KIND_MOUNT_ON', 'KIND_MOUNT_OFF', 'KIND_SNAP',
     'KIND_STATS', 'KIND_SHUTDOWN', 'KIND_TAP_ON', 'KIND_TAP_OFF',
     'KIND_MOUNT_KICK', 'KIND_USERS_REQ', 'KIND_USERS_REP', 'KIND_USER_KICK',
-    'KIND_NAMES',
+    'KIND_STR', 'KIND_STR_REQ', 'KIND_STR_PULL', 'KIND_STR_DATA', 'KIND_NAMES',
+    'USER_ROW_FIELDS', 'USERS_FRAME_BYTES', 'USERS_MAX_ROWS',
+    'STR_FRAME_BYTES', 'STR_REFRESH_SECONDS', 'STR_PULL_SECONDS', 'EXT_STR_MAX',
     'Bus', 'encode_frame', 'decode_frame', 'split_name',
     'bus_available', 'bus_namespace',
     'probe_slots', 'reap_orphan_shards',
@@ -112,6 +123,14 @@ KIND_USERS_REQ = 9
 KIND_USERS_REP = 10
 #: master -> shard：踢掉某个账号的全部连接（Web 改口令/删用户后让旧会话失效）
 KIND_USER_KICK = 11
+#: master -> shard：全站 STR 行（分帧 JSON，shard 缓存后用于 SOURCETABLE）
+KIND_STR = 12
+#: shard -> master：我刚起来，请把当前的 STR 表给我一份
+KIND_STR_REQ = 13
+#: master -> pin：把外部 relay 的**全部** STR 行给我（不受 STATS 的 200 条上限）
+KIND_STR_PULL = 14
+#: pin -> master：上一条的应答（分帧 JSON）
+KIND_STR_DATA = 15
 
 KIND_NAMES = {
     KIND_DATA: 'data',
@@ -126,6 +145,10 @@ KIND_NAMES = {
     KIND_USERS_REQ: 'users_req',
     KIND_USERS_REP: 'users_rep',
     KIND_USER_KICK: 'user_kick',
+    KIND_STR: 'str',
+    KIND_STR_REQ: 'str_req',
+    KIND_STR_PULL: 'str_pull',
+    KIND_STR_DATA: 'str_data',
 }
 
 #: master 进程在总线上的逻辑下标（子进程是 0..shards-1）
@@ -147,6 +170,24 @@ USERS_FRAME_BYTES = 44 * 1024
 #: 设上限是为了让"某个进程突然报 200 万条"变成一个可观测的 `truncated`
 #: 标记，而不是把 master 的内存吃光。收发两侧共用。
 USERS_MAX_ROWS = 50000
+
+#: 单帧 STR 表的目标字节上限（理由同 `USERS_FRAME_BYTES`：超长 dgram 会被
+#: `recv()` 静默截断，整帧丢弃后才表现为"SOURCETABLE 少了一批挂载点"）。
+STR_FRAME_BYTES = 44 * 1024
+
+#: STR 表在 master 侧的重发周期。只在内容变化时发，这个值只是"万一漏帧"的
+#: 兜底刷新；shard 重启时另有 `KIND_STR_REQ` 立即拉取，不必等它。
+STR_REFRESH_SECONDS = 30.0
+
+#: master 向 pin 拉"外部 relay 全量 STR"的周期。不进每秒 STATS 是刻意的：
+#: 外部挂载点上千条时整表 150KB+，1 Hz 拉一次纯属浪费，而外部 STR 表本身
+#: 只在 relay 刷新上游 SOURCETABLE 时变（上游周期通常 6h）。
+STR_PULL_SECONDS = 20.0
+
+#: 外部 STR 最多带多少条。上游公共 caster 有上万条 STR，全量塞进 SOURCETABLE
+#: 既没用（客户端只查自己那一个）又把每条连接的首包撑到几百 KB。超限时置
+#: `truncated` 让日志能看见，绝不静默。
+EXT_STR_MAX = 5000
 
 
 def bus_available() -> bool:
@@ -574,6 +615,80 @@ class Bus:
             doc['truncated'] = 1
         payload = json.dumps(doc, separators=(',', ':')).encode('utf-8')
         return self._publish(KIND_USERS_REP, payload, broadcast=False)
+
+    # ---------------- STR 表（SOURCETABLE） ----------------
+
+    def publish_str_req(self) -> int:
+        """shard → master：我刚起来，把当前 STR 表给我一份。
+
+        只发 master。没有这条的话，exec 重启的 shard 要么等 30s 兜底刷新，
+        要么一直用它启动前的旧缓存 —— 期间连到它上面的客户端拿到的
+        SOURCETABLE 是过期/空表，典型现象就是"重连一次挂载点就查不到了"。
+        """
+        return self._publish(KIND_STR_REQ, b'', broadcast=False)
+
+    def publish_str_table(self, epoch: int, rows) -> int:
+        """master → 所有 shard：全站 STR 行，按字节自动分帧。
+
+        `rows` 是 `[[name, str_line], ...]`。分帧是必须的：外部挂载点上千条时
+        整表 150KB+，超过 `MAX_DGRAM` 会被接收端**静默截断**（`recv()` 不报错，
+        `decode_frame` 判长度不符后整帧丢弃），现象是"SOURCETABLE 随机少一批
+        挂载点"，比整表空更难查。
+
+        返回实际发出的帧数（0 表示没有行可发，但仍会广播一帧空表：
+        shard 侧必须能把缓存清空，否则源站全下线后 SOURCETABLE 还留着旧行）。
+        """
+        rows = [(str(n), str(l)) for n, l in (rows or []) if n and l]
+        if not rows:
+            doc = {'epoch': int(epoch), 'part': 0, 'parts': 1, 'rows': []}
+            payload = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+            return self._publish(KIND_STR, payload, broadcast=True)
+        chunks: List[List[List[str]]] = [[]]
+        size = 0
+        for row in rows:
+            # +3 是 JSON 的逗号/括号估计，宁可多算一点
+            weight = len(row[0].encode('utf-8')) + len(row[1].encode('utf-8')) + 8
+            if chunks[-1] and size + weight > STR_FRAME_BYTES:
+                chunks.append([])
+                size = 0
+            chunks[-1].append(row)
+            size += weight
+
+        parts = len(chunks)
+        sent = 0
+        for i, chunk in enumerate(chunks):
+            doc = {'epoch': int(epoch), 'part': i, 'parts': parts,
+                   'rows': chunk}
+            payload = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+            if len(payload) > MAX_DGRAM - HEADER_SIZE:
+                # 单行本身就超限（异常长的 STR 行）：截断这一帧反而会把行
+                # 切成半条，宁可丢掉整行并留日志——半个 STR 行会让客户端
+                # 解析出错误的挂载点字段。
+                continue
+            sent += self._publish(KIND_STR, payload, broadcast=True)
+        return sent
+
+    def publish_str_pull(self, target: int) -> int:
+        """master → pin shard：把外部 relay 的**全量** STR 行给我。
+
+        为什么不走每秒的 STATS：`_EXTERNAL_ROW_LIMIT`（200）是给 Web 面板看的
+        采样上限，而 SOURCETABLE 必须**全量**——否则分片下外部挂载点只出现在
+        前 200 个之后的部分全丢，表现为"单进程能查到、分片查不到"。
+        定向发给 pin（`target`）而不是广播：只有它跑 relay。
+        """
+        return self._publish(KIND_STR_PULL, b'', target=int(target))
+
+    def publish_ext_str(self, epoch: int, part: int, parts: int, rows,
+                        truncated: bool = False) -> int:
+        """pin → master：外部 STR 表的一个分片（`rows` 是 `[[name, line]]`）。"""
+        doc = {'epoch': int(epoch), 'part': int(part), 'parts': int(parts),
+               'rows': rows}
+        if truncated:
+            doc['truncated'] = 1
+        payload = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+        if len(payload) > MAX_DGRAM - HEADER_SIZE:
+            return 0
+        return self._publish(KIND_STR_DATA, payload, broadcast=False)
 
     def publish_shutdown(self) -> int:
         # master 也要收到：它自己不看总线的停机帧，但多一条无害，

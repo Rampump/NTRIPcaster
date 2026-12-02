@@ -103,9 +103,61 @@ def _challenge(ntrip_version, message, protocol_type='ntrip2_0',
                     username=username)
 
 
-def build_sourcetable_content():
-    """CAS + NET + STR 行，纯文本（不含 HTTP/SOURCETABLE 头）。"""
-    mount_list = connection.generate_mount_list()
+def _line_mount(line: str) -> str:
+    """从一行 STR 里取挂载点名（第 2 个字段）。取不到返回空串。"""
+    parts = (line or '').split(';')
+    return parts[1].strip() if len(parts) > 1 else ''
+
+
+def merge_sourcetable_lines(local_lines, cluster_lines=None,
+                            online_names=None, default_builder=None):
+    """合成 SOURCETABLE 的 STR 行：本地 → 集群缓存 → 在线兜底。
+
+    分片下每个 shard 只知道自己那份 STR（只有持有源站的进程有），客户端
+    按 SO_REUSEPORT 随机落 shard，所以必须把 master 汇总的全站行也带上，
+    否则 3/4 的连接会拿到一张只有 CAS+NET 的表。
+
+    三段优先级（与单进程"本地优先"口径一致）：
+    1. `local_lines`：本进程真正持有源站的行（内容最新，优先）；
+    2. `cluster_lines`：master 汇总的其他 shard 的行（`{name: line}`）；
+    3. `online_names`：集群说在线、但两边都还没有 STR 的名字（源站刚连上，
+       明细还没到）—— 用默认模板补一行。**不能省略**：客户端拿到表才知道
+       有这个挂载点，否则这一两秒里它连挂载点都不存在。
+    """
+    out = []
+    seen = set()
+    for line in local_lines or ():
+        name = _line_mount(line)
+        if name:
+            if name in seen:
+                continue
+            seen.add(name)
+        out.append(line)
+
+    for name, line in (cluster_lines or {}).items():
+        if not name or name in seen or not line:
+            continue
+        out.append(line)
+        seen.add(name)
+
+    builder = default_builder or (lambda n: connection.build_default_str(
+        n, {'mount_name': n}, log=False))
+    for name in online_names or ():
+        if not name or name in seen:
+            continue
+        out.append(builder(name))
+        seen.add(name)
+    return out
+
+
+def build_sourcetable_content(mount_list=None):
+    """CAS + NET + STR 行，纯文本（不含 HTTP/SOURCETABLE 头）。
+
+    `mount_list` 为 None 时用本进程的在线表（thread 模式、单进程行为不变）；
+    分片下由 reactor 传入 `merge_sourcetable_lines(...)` 的结果。
+    """
+    if mount_list is None:
+        mount_list = connection.generate_mount_list()
 
     cas_line = (f"CAS;{config.APP_AUTHOR};{config.NTRIP_PORT};{config.APP_NAME};"
                 f"{config.APP_AUTHOR};0;{config.CASTER_COUNTRY};"
