@@ -354,9 +354,17 @@ def init_db():
             admin_username = config.DEFAULT_ADMIN['username']
             admin_password = config.DEFAULT_ADMIN['password']
             hashed_password = hash_password(admin_password)
-            c.execute("INSERT INTO admins (username, password) VALUES (?, ?)", (admin_username, hashed_password))
-            print(f"已创建默认管理员: {admin_username}/{admin_password}（请首次登录后立即修改）")
-            log_warning("检测到使用默认管理员口令，请登录后立刻修改密码，并在 config.ini 中设置强口令")
+            # `OR IGNORE` 不是可有可无的：分片模式下 N 个子进程会**同时**
+            # 走到这里（"先查后插"天然有竞态），没有它就会有一个 shard 因为
+            # `UNIQUE constraint failed: admins.username` 起不来，master 只看到
+            # "shard 反复重启"。这个竞态在单进程下永远测不出来。
+            c.execute("INSERT OR IGNORE INTO admins (username, password) "
+                      "VALUES (?, ?)", (admin_username, hashed_password))
+            if c.rowcount:
+                print(f"已创建默认管理员: {admin_username}/{admin_password}"
+                      f"（请首次登录后立即修改）")
+                log_warning("检测到使用默认管理员口令，请登录后立刻修改密码，"
+                            "并在 config.ini 中设置强口令")
 
         # 演示站需要按时间清理过期数据，但 users/mounts 原来没有创建时间列。
         # 用 ALTER TABLE 增量补列（老库无痛升级），已有行留空表示「时间未知」，

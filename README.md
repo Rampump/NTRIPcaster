@@ -95,6 +95,36 @@ Rollout and rollback: switch `NTRIP_IO_MODE` from `thread` to `epoll`, then remo
 to fall back to the default. All three stages must behave identically (byte-for-byte identical
 forwarding). Rollback is deleting that one environment variable and restarting.
 
+### Multi-process sharding (`[io] shards`)
+
+Past the single-core ceiling, set `[io] shards = N` (or `NTRIP_SHARDS=N`) to run **one master +
+N reactor processes** on the same port:
+
+```
+master       Web UI + supervision + stats aggregation (no data plane, holds no client socket)
+shard 0      listener + SOURCE handling + fan-out      <- sources are pinned here
+shard 1..N-1 listener + fan-out                        <- source frames arrive over a dgram bus
+```
+
+* Connections are spread by the kernel (`SO_REUSEPORT`, 4-tuple hash) — **not** by mount
+  affinity, so a single hot mount point still uses every core.
+* Cross-process cost is `frame rate × (N-1)` messages, **independent of subscriber count**;
+  subscribers are always fanned out locally by the shard they landed on.
+* A source that lands on a non-pinned shard is **handed over** (fd + already-read handshake
+  bytes via `SCM_RIGHTS`) instead of being refused: a 503 would cost 2/4/12/22s of receiver
+  retry backoff and a 404 storm for every subscriber.
+* Requirements: Linux, `mode = epoll`, and `fork`. Otherwise the service logs a warning and runs
+  single-process — it never runs half-sharded.
+* `shards = 1` (default) is byte-for-byte the old behaviour; that is the rollback path.
+* The master has no data plane, so Web pages get their data from shard reports: totals, traffic
+  and mount online state are aggregated every second; STR rows, per-mount rate/bytes/subscribers
+  and external mounts are reported by the shard that owns the source. Live RTCM decoding is
+  **opt-in per view** — the master asks that shard to tap the stream only while the panel is
+  open, so an unopened panel costs nothing.
+* Known limitation: the per-connection user list (each account's IP and connection list) is still
+  missing in sharded mode, because there is no cross-process connection table yet; only the
+  account count is shown.
+
 ## External Caster Relay (optional)
 
 Off by default. Set `EXTERNAL_CASTER_ENABLED=true` and add upstream casters in **Settings → External casters** (host, port, credentials, account pool). `EXTERNAL_CASTER_UI_ENABLED=false` keeps the backend relay running while hiding the configuration page — useful for test servers.

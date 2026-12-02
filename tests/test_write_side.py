@@ -1,4 +1,4 @@
-"""W3 写侧验收：EPOLLOUT 时序 / 零拷贝扇出 / 背压丢弃 / 慢客户端断连。
+"""W3 写侧验收：EPOLLOUT 时序 / 零拷贝扇出 / 背压断连 / 慢客户端断连。
 
 ## 分两层
 
@@ -122,14 +122,38 @@ def make_session(caster, fd=77, role='client'):
     return sess
 
 
+def test_socket_buffers():
+    print('\n[W3.0] socket 缓冲配置不被旧 BUFFER_SIZE 覆盖')
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        EpollNTRIPCaster._configure_socket(sock)
+        SimpleDataForwarder()._enable_keepalive(sock)
+        snd = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        rcv = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        check('发送缓冲不是旧 80KB 配置',
+              snd < config.BUFFER_SIZE,
+              f'{snd} >= {config.BUFFER_SIZE}')
+        check('接收缓冲不是旧 80KB 配置',
+              rcv < config.BUFFER_SIZE,
+              f'{rcv} >= {config.BUFFER_SIZE}')
+        check('发送缓冲接近配置的 8KB（内核最多放大一倍）',
+              snd <= config.IO_SOCKET_SNDBUF * 2,
+              f'{snd} > {config.IO_SOCKET_SNDBUF * 2}')
+        check('接收缓冲接近配置的 16KB（内核最多放大一倍）',
+              rcv <= config.IO_SOCKET_RCVBUF * 2,
+              f'{rcv} > {config.IO_SOCKET_RCVBUF * 2}')
+    finally:
+        sock.close()
+
+
 def test_write_buffer():
     print('\n[W3.1] 写缓冲与 EPOLLOUT 时序')
     caster = make_caster()
     sess = make_session(caster)
-    # 内核只吃 10KB，我们塞 40KB → 必然写不完
+    # 内核只吃 10KB，我们塞 21KB（低于 32KB 断连阈值）→ 写不完但不触发慢客户端
     sess.sock = FakeSock(per_send=4096, budget=10000)
 
-    caster._append_refs(sess, [(0.0, b'x' * 1400)] * 30)
+    caster._append_refs(sess, [(0.0, b'x' * 1400)] * 15)
     caster._flush_out(sess)
 
     check('写不完时保留剩余（wbuf_bytes > 0）', sess.wbuf_bytes > 0,
@@ -156,7 +180,7 @@ def test_write_buffer():
 
 
 def test_backpressure():
-    print('\n[W3.4/3.5] 积压丢弃：按引用出队、保留最新窗口')
+    print('\n[W3.4/3.5] 积压超限：明确断开慢客户端')
     caster = make_caster()
     sess = make_session(caster)
     sess.sock = FakeSock(per_send=4096, budget=0)     # 一个字节都不吃
@@ -170,48 +194,39 @@ def test_backpressure():
     refs = [(0.0, chunk)] * rounds
     caster._append_refs(sess, refs)
 
-    check('积压被压到上限以内', sess.wbuf_bytes <= limit,
-          f'{sess.wbuf_bytes} > {limit}')
-    check('保留窗口不为空（跳到最新而不是清空）', sess.wbuf_bytes > 0,
-          f'{sess.wbuf_bytes}')
-    check('丢弃字节已记账',
-          fwd.stats.get('dropped_bytes', 0) > dropped_before,
-          f"{fwd.stats.get('dropped_bytes', 0)}")
-    check('队列里只剩引用（未发生字节拼接）',
-          all(isinstance(c, bytes) for c in sess.out_queue))
-
-    # 恢复可写：能正常写出剩余数据（说明丢弃没有破坏队列结构）
-    sess.sock.budget = 10 ** 7
-    caster._flush_out(sess)
-    check('丢弃后仍能正常写空', sess.wbuf_bytes == 0 and not sess.closing,
-          f'{sess.wbuf_bytes}, closing={sess.closing}')
+    check('积压超限后会话被断开', sess.closing)
+    check('队列已清空，不保留静默残缺流',
+          sess.wbuf_bytes == 0 and not sess.out_queue,
+          f'{sess.wbuf_bytes}, queue={len(sess.out_queue)}')
+    check('没有走静默 dropped_bytes 路径',
+          fwd.stats.get('dropped_bytes', 0) == dropped_before,
+          f"{fwd.stats.get('dropped_bytes', 0)} != {dropped_before}")
+    check('慢客户端断开计数增加', caster.slow_clients_kicked == 1,
+          f'{caster.slow_clients_kicked}')
+    check('socket 已关闭', sess.sock.closed)
 
 
-def test_frame_align():
-    print('\n[W3.7] 丢弃点对齐 RTCM 帧首（0xD3）')
+def test_queue_age():
+    print('\n[W3.4-age] 应用队列超过时间预算 → 明确断开')
     caster = make_caster()
     sess = make_session(caster)
     sess.sock = FakeSock(per_send=4096, budget=0)
-
-    # 每块都以 7 字节垃圾开头，第 8 个字节才是帧首
-    chunk = b'\xe0' * 7 + b'\xd3' + b'z' * 1392
-    limit = int(config.CLIENT_PENDING_MAX_BYTES)
-    rounds = (limit * 3) // len(chunk)
-    caster._append_refs(sess, [(0.0, chunk)] * rounds)
-
-    head = sess.out_queue[0]
-    check('丢弃后队首从 0xD3 起始',
-          head[sess.out_off:sess.out_off + 1] == b'\xd3',
-          f'off={sess.out_off}, byte={head[sess.out_off:sess.out_off + 1]!r}')
-    check('对齐跳过的字节计入丢弃', sess.out_off == 7, f'{sess.out_off}')
-
-    # 找不到 0xD3 时退回字节级丢弃，不崩
-    caster2 = make_caster()
-    sess2 = make_session(caster2, fd=78)
-    sess2.sock = FakeSock(per_send=4096, budget=0)
-    caster2._append_refs(sess2, [(0.0, b'\x00' * 1400)] * rounds)
-    check('无 0xD3 时不会越界/崩溃', sess2.out_queue and sess2.out_off == 0,
-          f'off={sess2.out_off}')
+    old_age = config.CLIENT_PENDING_MAX_AGE_MS
+    config.CLIENT_PENDING_MAX_AGE_MS = 100
+    try:
+        caster._append_refs(
+            sess, [(time.time() - 1.0, b'z' * 1400)])
+        check('数据未超过字节上限但年龄超限时仍断开',
+              sess.closing and sess.wbuf_bytes == 0,
+              f'closing={sess.closing}, wbuf={sess.wbuf_bytes}')
+        check('时间阈值断开计入慢客户端统计',
+              caster.slow_clients_kicked == 1,
+              f'{caster.slow_clients_kicked}')
+        stats = caster._queue_age_stats()
+        check('队列年龄统计可见', stats['queue_age_samples'] > 0,
+              str(stats))
+    finally:
+        config.CLIENT_PENDING_MAX_AGE_MS = old_age
 
 
 def test_slow_client():
@@ -567,7 +582,7 @@ def e2e_main():
               not any(n.startswith('forwarder-sender') for n in names), str(names))
 
         # ---------- S1 慢客户端 ----------
-        config.IO_WRITE_HIGH_WATER = 200 * 1024
+        config.IO_WRITE_HIGH_WATER = 32 * 1024
         config.IO_SLOW_CLIENT_GRACE = 2
 
         slow = []
@@ -598,11 +613,16 @@ def e2e_main():
         reader.start()
 
         kicked_before = caster.slow_clients_kicked
-        # 推 ~1.6MB：慢客户端不读，服务端 wbuf 必然超水位。
+        # 推 ~1.6MB：慢客户端不读，服务端 wbuf 必然超过 32KB。
         # 注意每块必须够大——60 字节的小块 1200 个才 72KB，会被内核缓冲
         # 整段吞掉，应用层 wbuf 永远是 0，用例就成了"测了个寂寞"。
         blob = b''.join(make_payload(20000 + i, size=1400) for i in range(1200))
-        src.sendall(blob)
+        # 不要一次性 sendall：正常客户端读线程还没被调度时，1.6MB 突发
+        # 也会把它的 32KB 应用队列打爆。这里渐进发送，单独验证“慢的会被
+        # 踢、正常并发的不会”。
+        for off in range(0, len(blob), 8192):
+            src.sendall(blob[off:off + 8192])
+            time.sleep(0.01)
 
         deadline = time.time() + 15
         while time.time() < deadline and caster.slow_clients_kicked < 3:
@@ -937,9 +957,10 @@ def test_write_backoff():
 def main():
     only_e2e = '--e2e' in sys.argv
     if not only_e2e:
+        test_socket_buffers()
         test_write_buffer()
         test_backpressure()
-        test_frame_align()
+        test_queue_age()
         test_slow_client()
         test_forwarder_modes()
         test_drain_mount()

@@ -87,7 +87,7 @@ docker run -d \
   -e NTRIP_IO_MODE=epoll \
   -e NTRIP_LISTEN_BACKLOG=32768 \
   -e NTRIP_SOCKET_RCVBUF=16384 \
-  -e NTRIP_SOCKET_SNDBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=8192 \
   ccr.ccs.tencentyun.com/2rtk/ntripcaster:latest
 ```
 
@@ -129,7 +129,7 @@ docker run -d \
   -e NTRIP_IO_MODE=epoll \
   -e NTRIP_LISTEN_BACKLOG=32768 \
   -e NTRIP_SOCKET_RCVBUF=16384 \
-  -e NTRIP_SOCKET_SNDBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=8192 \
   ccr.ccs.tencentyun.com/2rtk/ntripcaster:latest
 ```
 
@@ -236,7 +236,7 @@ docker run -d \
   -e NTRIP_IO_MODE=epoll \
   -e NTRIP_LISTEN_BACKLOG=32768 \
   -e NTRIP_SOCKET_RCVBUF=16384 \
-  -e NTRIP_SOCKET_SNDBUF=16384 \
+  -e NTRIP_SOCKET_SNDBUF=8192 \
   -v $(pwd)/data/logs:/app/logs \
   -v $(pwd)/data/data:/app/data \
   -v $(pwd)/data/config:/app/config \

@@ -11,7 +11,7 @@ def test_docker_defaults_are_12k_ready():
     assert 'NTRIP_IO_MODE=epoll' in dockerfile
     assert 'NTRIP_LISTEN_BACKLOG=32768' in dockerfile
     assert 'NTRIP_SOCKET_RCVBUF=16384' in dockerfile
-    assert 'NTRIP_SOCKET_SNDBUF=16384' in dockerfile
+    assert 'NTRIP_SOCKET_SNDBUF=8192' in dockerfile
 
     for required in (
         'net.core.somaxconn: 65535',

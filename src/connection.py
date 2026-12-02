@@ -102,6 +102,45 @@ class MountInfo:
             'final_str_generated': self.final_str_generated,
             'custom_info': self.custom_info
         }
+def build_default_str(mount_name: str, info: dict, log: bool = False) -> str:
+    """源站没给 STR 时按默认模板生成一行，保证挂载点在 STR 表里可见。
+
+    抽成模块级函数是因为它有两个调用方：单进程的 `generate_mount_list()`
+    和分片模式下 master 的 `ShardMountView.generate_mount_list()`。两处各写
+    一份就会漂移 —— 一处改了字段顺序，另一个模式下的 STR 表就错列。
+
+    `info` 只需要 `lat` / `lon` / `user_agent` 三个键（来自 MountInfo.to_dict
+    或 shard 上报的明细）。
+    """
+    lat = info.get('lat')
+    lon = info.get('lon')
+    mount_data = [
+        'STR',
+        mount_name,                                  # 挂载点名称
+        'none',                                      # 城市名称/描述
+        'RTCM 3.3',                                  # format
+        '1005(10)',                                  # format_details
+        '0',                                         # carrier
+        'GPS',                                       # nav_system
+        '2RTK',                                      # network
+        'CHN',                                       # country
+        str(lat) if lat is not None else '0.0',      # latitude
+        str(lon) if lon is not None else '0.0',      # longitude
+        '0',                                         # nmea
+        '0',                                         # solution
+        info.get('user_agent') or 'unknown',         # generator
+        'N',                                         # compression
+        'B',                                         # authentication
+        'N',                                         # fee
+        '500',                                       # bitrate
+        'NO',                                        # misc
+    ]
+    line = ';'.join(mount_data)
+    if log:
+        log_info(f"已为挂载点 {mount_name} 创建STR: {line}", 'connection_manager')
+    return line
+
+
 class ConnectionManager:
     """连接和挂载点管理器 - 统一管理在线挂载点、用户连接和STR表"""
     
@@ -1158,31 +1197,12 @@ class ConnectionManager:
                     mount_list.append(mount_info.str_data)
 
                 else:
-                    # 生成默认的NTRIP格式信息
-                    mount_data = [
-                        'STR',
-                        mount_name, #挂载点名称
-                        'none',  # 城市名称或其他描述 默认none
-                        'RTCM 3.3',  # format
-                        '1005(10)',  # format_details
-                        '0',  # carrier
-                        'GPS',  # nav_system
-                        '2RTK',  # network
-                        'CHN',  # country
-                        str(mount_info.lat) if mount_info.lat is not None else '0.0',  # latitude
-                        str(mount_info.lon) if mount_info.lon is not None else '0.0',  # longitude
-                        '0',  # nmea
-                        '0',  # solution
-                        mount_info.user_agent or 'unknown',  # generator
-                        'N',  # compression
-                        'B',  # authentication
-                        'N',  # fee
-                        '500',  # bitrate
-                        'NO'  # misc
-                    ]
-                    mount_info_str = ';'.join(mount_data)
-                    mount_list.append(mount_info_str)
-                    log_info(f"已为挂载点 {mount_name} 创建STR: {mount_info_str}", 'connection_manager')
+                    mount_list.append(build_default_str(mount_name, {
+                        'mount_name': mount_name,
+                        'lat': mount_info.lat,
+                        'lon': mount_info.lon,
+                        'user_agent': mount_info.user_agent,
+                    }, log=True))
 
         # 外部挂载点按缓存原样补齐；同名已被本地占用的跳过（本地永远优先）
         local_names = set()

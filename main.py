@@ -15,6 +15,16 @@ from threading import Thread
 # 解析命令行参数
 parser = argparse.ArgumentParser(description='2RTK NTRIP Caster')
 parser.add_argument('--config', type=str, help='配置文件路径')
+# 内部参数：由 master 用 exec 拉起 shard 进程时使用，不出现在 --help 里。
+# 重启为什么不用 fork 见 src/shard_supervisor.py::_spawn_exec。
+parser.add_argument('--shard-worker', type=int, default=None,
+                    help=argparse.SUPPRESS)
+parser.add_argument('--shard-count', type=int, default=0,
+                    help=argparse.SUPPRESS)
+parser.add_argument('--bus-namespace', type=str, default='',
+                    help=argparse.SUPPRESS)
+parser.add_argument('--master-pid', type=int, default=0,
+                    help=argparse.SUPPRESS)
 args = parser.parse_args()
 
 # 添加项目根目录到Python路径
@@ -149,6 +159,10 @@ class ServiceManager:
         self.db_manager = None
         self.web_manager = None
         self.ntrip_caster = None
+        # 多进程分片（S1）：非 None 表示数据面在 N 个子进程里，master 只管
+        # Web + 监督 + 统计汇聚。fork 在 `main()` 里已经做完（必须早于任何
+        # 线程/DB 连接），这里只接管它的统计代理。
+        self.supervisor = None
         self.web_thread = None
         self.running = False
         self.stopping = False  # 添加停止标志位，防止重复调用
@@ -178,12 +192,23 @@ class ServiceManager:
             #    订阅者计数"都经它判定，晚于 forwarder 初始化会让前几条
             #    注册走进另一条路径。
             from src import cluster_state
-            _cs = cluster_state.init_cluster_state()
+            if self.supervisor is not None:
+                # master 没有数据面，但 Web 的"在线挂载点"要能显示：挂到总线
+                # 上用 ShardedState 的只读视图（MOUNT_ON/OFF/SNAP 由 stats
+                # 读线程喂进来）。若按 shards=1 初始化，Web 会恒显示 0 个在线
+                # 挂载点，运维会误判成源站掉了——这比面板空白更糟。
+                _cs = cluster_state.init_cluster_state(
+                    shards=self.supervisor.shards, idx=0,
+                    bus=self.supervisor.bus)
+            else:
+                _cs = cluster_state.init_cluster_state()
             _csd = _cs.describe()
+            # 用 .get 不用下标：后端有两套实现，键集不齐时宁可少打一个字段，
+            # 也不能让 master 在启动日志这一行把整个进程打死。
             logger.log_system_event(
-                f"集群状态后端 - {_csd['backend']} (shards={_csd['shards']}, "
-                f"requested={_csd['requested_shards']}, "
-                f"单进程连接上限={_csd['connection_limit']})")
+                f"集群状态后端 - {_csd.get('backend')} (shards={_csd.get('shards')}, "
+                f"requested={_csd.get('requested_shards', _csd.get('shards'))}, "
+                f"单进程连接上限={_csd.get('connection_limit')})")
             
             # 1. 初始化数据库
             self.db_manager = DatabaseManager()
@@ -192,12 +217,27 @@ class ServiceManager:
             
             # 2. 初始化并启动数据转发器
             forwarder.initialize()
-            forwarder.start_forwarder()
+            if self.supervisor is None:
+                forwarder.start_forwarder()
+            else:
+                # 分片模式：master 不承担数据面，转发器在这里只用来回答
+                # Web 的"队列/丢弃"计数，绝不起 broadcast/sender 线程
+                # （它是一个没有任何客户端的空实例，起线程等于白烧 CPU）。
+                forwarder.get_forwarder().set_event_driven(True)
             logger.log_system_event('数据转发器初始化完成')
 
             # 2.5 外部 Caster（总开关关闭时是 no-op）
-            from src import external_caster
-            external_caster.get_manager().start()
+            # 分片模式下**只有 pin shard 能起 relay**：master 没有数据面，它起的
+            # relay 拉回来的数据没有任何订阅者，却会真的去连上游——外部挂载点
+            # 的上游连接数变成 ×2，撞上对方的风控就是我们被封。更糟的是 master
+            # 登记外部挂载点时会向所有 shard 广播 MOUNT_ON，让它们短暂地把一个
+            # 没有数据的挂载点当成在线（1 秒后才被 SNAP 纠正）。
+            if self.supervisor is None:
+                from src import external_caster
+                external_caster.get_manager().start()
+            else:
+                logger.log_system_event(
+                    '外部 Caster relay 只在 pin shard 内运行（master 不重复拉流）')
             
             # 3. RTCM解析现在集成在connection_manager中，无需单独启动
             logger.log_system_event('RTCM解析器集成完成')
@@ -206,23 +246,18 @@ class ServiceManager:
             self._start_web_interface()
             
             # 5. 启动NTRIP服务器（在单独线程中）
-            # 数据面实现由 [io] mode 决定：thread（默认，等价旧行为）或 epoll。
-            from src.ntrip_reactor import create_ntrip_server
-            self.ntrip_caster = create_ntrip_server(self.db_manager)
-            _io_mode = getattr(self.ntrip_caster, 'io_mode', None) \
-                or getattr(config, 'IO_MODE', 'thread')
-            # 这行是压测与现场排障的唯一依据：日志里没有 io_mode=epoll，
-            # 就说明这轮跑的还是旧线程模型（Windows 无 epoll 时会静默回落）。
-            logger.log_system_event(
-                f'NTRIP 数据面已启动 - io_mode={_io_mode}, '
-                f'实现={type(self.ntrip_caster).__name__}')
-            if (getattr(config, 'IO_MODE_RAW', _io_mode) == 'epoll'
-                    and _io_mode != 'epoll'):
-                logger.log_warning(
-                    f'配置要求 epoll 但当前平台不支持，已回落 {_io_mode}')
-            self.ntrip_thread = threading.Thread(target=self.ntrip_caster.start, daemon=True)
-            self.ntrip_thread.start()
-            time.sleep(1)  # 等待NTRIP服务器启动
+            if self.supervisor is not None:
+                # 分片模式：数据面已在 N 个子进程里跑着，master 只挂一个
+                # 统计代理冒充 `ntrip_caster`（字段名与 reactor 完全一致，
+                # 所以下面的 get_system_stats / Web 一行都不用改）。
+                self.ntrip_caster = self.supervisor.stats
+                self.supervisor.start_stats_reader()
+                logger.log_system_event(
+                    f'NTRIP 数据面运行在 {self.supervisor.shards} 个分片进程中'
+                    f'（源站 pin={self.supervisor.source_pin}，'
+                    f'总线={self.supervisor.namespace}），master 不持有连接')
+            else:
+                self._start_reactor()
             
             # 6. 注册信号处理
             signal.signal(signal.SIGINT, self._signal_handler)
@@ -252,6 +287,26 @@ class ServiceManager:
             self.stop_all_services()
             raise
     
+    def _start_reactor(self):
+        """单进程路径：起 epoll/thread 数据面线程（行为与改造前一致）。"""
+        # 数据面实现由 [io] mode 决定：thread（默认，等价旧行为）或 epoll。
+        from src.ntrip_reactor import create_ntrip_server
+        self.ntrip_caster = create_ntrip_server(self.db_manager)
+        _io_mode = getattr(self.ntrip_caster, 'io_mode', None) \
+            or getattr(config, 'IO_MODE', 'thread')
+        # 这行是压测与现场排障的唯一依据：日志里没有 io_mode=epoll，
+        # 就说明这轮跑的还是旧线程模型（Windows 无 epoll 时会静默回落）。
+        logger.log_system_event(
+            f'NTRIP 数据面已启动 - io_mode={_io_mode}, '
+            f'实现={type(self.ntrip_caster).__name__}')
+        if (getattr(config, 'IO_MODE_RAW', _io_mode) == 'epoll'
+                and _io_mode != 'epoll'):
+            logger.log_warning(
+                f'配置要求 epoll 但当前平台不支持，已回落 {_io_mode}')
+        self.ntrip_thread = threading.Thread(target=self.ntrip_caster.start, daemon=True)
+        self.ntrip_thread.start()
+        time.sleep(1)  # 等待NTRIP服务器启动
+
     def _start_web_interface(self):
         """启动Web管理界面（web.enabled=false 时整块跳过，不导入 Web 栈）"""
         if not getattr(config, 'WEB_ENABLED', True):
@@ -398,15 +453,56 @@ class ServiceManager:
                 logger.log_error(f"获取连接统计失败: {e}")
                 conn_stats = {}
 
+            # 分片模式：master 没有连接管理器，conn_stats 恒为 0，但挂载点
+            # 确实在线（在某个 shard 里）。用 shard 每秒上报汇总的 source_mounts
+            # 补上，否则首页"在线挂载点"显示 0，看着像源站掉了。
+            #
+            # S1.5 把同一个兜底补齐到 connections / users / total_bytes：
+            # 只补 mounts 时首页会同时出现「活跃连接 12,000」和「在线用户 0」，
+            # 前端两处读的是不同字段（app.js 顶部读 connections.active，
+            # 卡片读 counts.connections），看起来像程序坏了。
+            sharded = self.supervisor is not None
+
+            def _shard_fallback(single_val, shard_key):
+                if single_val:
+                    return single_val
+                if not sharded:
+                    return 0
+                try:
+                    return int(ntrip_stats.get(shard_key, 0) or 0)
+                except (TypeError, ValueError):
+                    return 0
+
+            _shard_mounts = len(ntrip_stats.get('source_mounts') or []) if sharded else 0
+
+            # 明细视图的诊断口径：`shards_reporting` 是**当前仍在按时上报**的
+            # shard 数，`mounts` 是视图里能看到的挂载点数。分片模式下
+            # "STR 表空"只可能是这两个数不对，直接看这里比翻日志快。
+            try:
+                from src import cluster_view as _cv
+                _mt = _cv.get_mount_table()
+                _cv_stats = _mt.stats() if _mt is not None else None
+            except Exception:
+                _cv_stats = None
+
             counts = {
                 # 统一口径：本机在线 + 外部正在出数据的 relay（不含 STR 缓存）
-                'mounts': conn_stats.get('total_mounts', 0),
-                'local_mounts': conn_stats.get('local_online_mounts', 0),
+                'mounts': conn_stats.get('total_mounts', 0) or _shard_mounts,
+                'local_mounts': conn_stats.get('local_online_mounts', 0) or _shard_mounts,
                 'external_relays': conn_stats.get('external_relay_mounts', 0),
                 'external_available': conn_stats.get('external_available_mounts', 0),
-                'users': conn_stats.get('total_users', 0),
-                'connections': conn_stats.get('total_connections', 0),
+                'users': _shard_fallback(conn_stats.get('total_users', 0), 'users'),
+                'connections': _shard_fallback(
+                    conn_stats.get('total_connections', 0), 'active_connections'),
             }
+
+            # 总流量：单进程取挂载点累加；分片取各 shard 上报的下行累计字节。
+            data_bytes = sum(
+                m.get('total_bytes', 0) for m in conn_stats.get('mounts', [])
+                if isinstance(m, dict)
+            )
+            if not data_bytes and sharded:
+                data_bytes = int(ntrip_stats.get('sent_bytes', 0) or 0)
 
             return {
                 'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -434,13 +530,22 @@ class ServiceManager:
                 'mounts': conn_stats.get('mounts', []),
                 'users': conn_stats.get('users', []),
                 'data_transfer': {
-                    'total_bytes': sum(
-                        m.get('total_bytes', 0) for m in conn_stats.get('mounts', [])
-                        if isinstance(m, dict)
-                    )
+                    'total_bytes': data_bytes
                 },
                 # 转发器实时计数：dropped_bytes 持续增长说明有客户端跟不上
-                'forwarder': self._get_forwarder_stats()
+                'forwarder': self._get_forwarder_stats(),
+                # 队列最老数据年龄：与连接 TTFB 分开，直接反映 RTCM 是否
+                # 已经开始发送旧历元。分片模式下取各 shard 的保守最大值。
+                'queue_age': {
+                    'p50_ms': ntrip_stats.get('queue_age_p50_ms', 0),
+                    'p95_ms': ntrip_stats.get('queue_age_p95_ms', 0),
+                    'p99_ms': ntrip_stats.get('queue_age_p99_ms', 0),
+                    'max_ms': ntrip_stats.get('queue_age_max_ms', 0),
+                    'samples': ntrip_stats.get('queue_age_samples', 0),
+                },
+                # 分片明细视图的自检（单进程为 None）。排障时先看这里：
+                # shards_reporting 掉到 0 = shard 没上报，mounts=0 = 视图空。
+                'cluster_view': _cv_stats,
             }
         except Exception as e:
             logger.log_error(f"获取系统统计数据失败: {e}", exc_info=True)
@@ -537,6 +642,10 @@ class ServiceManager:
         """主循环 - 监控服务状态"""
         while self.running:
             try:
+                # 分片模式：回收/重启死掉的 shard（每秒一次，内部有退避）
+                if self.supervisor is not None:
+                    self.supervisor.poll()
+
                 # 检查各服务状态
                 if self.ntrip_caster and not self.ntrip_caster.running:
                     logger.log_error('NTRIP服务器意外停止')
@@ -622,6 +731,16 @@ class ServiceManager:
                     self.web_manager.stop_rtcm_parsing()
                 except Exception as e:
                     logger.log_error(f'停止Web管理器时出错: {e}')
+
+            # 最后收 shard 子进程：**必须在 Web 之后**，否则运维在关闭过程中
+            # 打开管理页会看到"0 个分片在跑"，以为只是前端抽风。
+            if self.supervisor is not None:
+                try:
+                    self.supervisor.shutdown(
+                        grace=float(getattr(config, 'IO_SHUTDOWN_GRACE', 10) or 10) + 5)
+                except Exception as e:
+                    logger.log_error(f'停止分片子进程时出错: {e}')
+                self.supervisor = None
             
             logger.log_system_event('所有服务已关闭')
             
@@ -638,9 +757,42 @@ def get_server_instance():
     """获取服务器实例"""
     return server
 
+def _run_shard_worker() -> int:
+    """exec 起来的 shard 进程入口（只有一个数据面，没有 Web）。
+
+    这里**绝不能**调 `check_environment()`：它会 bind 2101/5757 来做端口探测，
+    而此刻 master 的 Web 正在 5757 上监听 —— 探测必然失败并 `sys.exit(1)`，
+    于是"shard 一重启就立刻退出"，看起来像配置坏了。
+    """
+    config.init_config()
+    try:
+        os.makedirs(config.LOG_DIR, exist_ok=True)
+        Path(config.DATABASE_PATH).resolve().parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        sys.stderr.write(f'shard worker: 无法创建目录: {exc}\n')
+
+    from src import ntrip_bus
+    from src.shard_supervisor import shard_child_main
+
+    shards = max(2, int(args.shard_count or 0)
+                 or int(getattr(config, 'IO_SHARDS', 1) or 1))
+    ns = args.bus_namespace or ntrip_bus.bus_namespace(
+        int(getattr(config, 'NTRIP_PORT', 2101) or 2101),
+        str(getattr(config, 'DATABASE_PATH', '') or ''))
+    pin = int(getattr(config, 'IO_SOURCE_PIN', 0) or 0)
+    if pin < 0 or pin >= shards:
+        pin = 0
+    return shard_child_main(int(args.shard_worker), shards, ns, pin,
+                            expected_parent=int(args.master_pid or 0))
+
+
 def main():
     """主函数"""
     global server
+    # 分片工作进程：master 用 exec 拉起的全新进程，走独立入口。
+    # 必须放在最前面——它不打印横幅、不检查端口、不起服务。
+    if args.shard_worker is not None:
+        sys.exit(_run_shard_worker())
     try:
         # 设置日志
         setup_logging()
@@ -654,9 +806,40 @@ def main():
 
         # 检查环境
         check_environment()
-        
+
+        # ---- 多进程分片：fork 必须发生在这里 ----
+        # 此刻进程里只有日志 handler，没有线程、没有 SQLite 连接、没有业务
+        # socket —— 这是唯一安全的 fork 点。往后再 fork 会继承线程与锁状态，
+        # 症状是"子进程启动后立刻卡死且没有日志"。
+        supervisor = None
+        _shards = int(getattr(config, 'IO_SHARDS', 1) or 1)
+        if _shards > 1:
+            from src import ntrip_bus
+            if not ntrip_bus.bus_available():
+                logger.log_warning(
+                    f'配置了 shards={_shards}，但当前平台没有 unix dgram 总线'
+                    f'（Windows），本次按单进程运行')
+            elif getattr(config, 'IO_MODE', 'thread') != 'epoll':
+                logger.log_warning(
+                    f'配置了 shards={_shards}，但 [io] mode={config.IO_MODE}；'
+                    f'分片只支持 epoll，本次按单进程运行')
+            else:
+                from src.shard_supervisor import ShardSupervisor
+                # pin 必须是一个真实存在的 shard 下标。配错（>= shards，或负数）
+                # 的后果不是"降级"，而是**所有源站都被交接给一个不存在的进程**：
+                # 每个 SOURCE 都会落到 sendmsg 成功、无人接管的分支上，接收机
+                # 只能按退避表 2/4/12/22s 反复重连，日志里却只看到"交接成功"。
+                _pin = int(getattr(config, 'IO_SOURCE_PIN', 0) or 0)
+                if _pin < 0 or _pin >= _shards:
+                    logger.log_warning(
+                        f'[io] source_pin={_pin} 越界（shards={_shards}），已回落到 0')
+                    config.IO_SOURCE_PIN = 0
+                supervisor = ShardSupervisor(_shards, config.IO_SOURCE_PIN)
+                supervisor.fork_children()
+
         # 创建服务器实例并启动所有服务
         server = ServiceManager()
+        server.supervisor = supervisor
         globals()['server'] = server  # 设置全局变量
         server.start_all_services()
         

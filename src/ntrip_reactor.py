@@ -16,7 +16,7 @@
 * **W3.1** 每连接写队列（`bytes` 引用）+ EPOLLOUT，写空立刻取消写监听；
 * **W3.3** 事件驱动扇出：源站读完一批数据**当场**推给下游，另有 100ms 兜底；
 * **W3.4/W3.5** 背压按引用出队、保留最新窗口；零拷贝（同一批块被 N 个客户端共享）；
-* **W3.6** 慢客户端 1MB/30s 主动断连（判定在定时器里，不在 flush 路径）；
+* **W3.6** 应用积压超过 32KB 立即断连；定时器路径作为兜底；
 * **W3.7** 丢弃点对齐 `0xD3` 帧首（只在丢弃路径）。
 
 `forwarder` 在 epoll 模式下**不启 broadcast / sender 线程**，改由 reactor 在
@@ -33,6 +33,7 @@ join 掉，避免两套写者写同一 socket。
 3. `stop()` 可从任意线程调用：只置位 + 唤醒 self-pipe，清理在循环退出路径做。
 """
 
+import array
 import errno
 import json
 import os
@@ -51,6 +52,7 @@ from . import connection
 from . import forwarder
 from . import ntrip_auth
 from . import ntrip_auth_pool
+from . import ntrip_bus
 from . import ntrip_protocol
 from . import ntrip_registrar
 from . import ntrip_response
@@ -66,6 +68,12 @@ _HANDSHAKE_MAX_BYTES = 16384
 _MAX_READ_PER_EVENT = 256 * 1024
 # 单次 recv 大小
 _RECV_SIZE = 16384
+# 每秒上报的挂载点明细里，一条 STATS 帧最多装几个挂载点。一条明细约 700B，
+# 16 条 ≈ 11KB，远低于 unix dgram 的单包上限；挂载点变多时自动分帧，不会
+# 因为某天配了 200 个站就发不出去（发不出去等于 Web 上一片空白）。
+_DETAIL_CHUNK = 16
+# 外部 relay 明细一帧最多带多少行（它们是上游缓存，可能上千条）
+_EXTERNAL_ROW_LIMIT = 200
 
 # 客户端 idle 判定：只在挂载点没有在线源时才计时（有源时数据本身就是心跳）
 _IDLE_SCAN_BATCH = 2048
@@ -84,7 +92,7 @@ class Session:
 
     __slots__ = (
         'sock', 'addr', 'fd', 'role', 'state',
-        'inbuf', 'out_queue', 'out_off', 'wbuf_bytes',
+        'inbuf', 'out_queue', 'out_times', 'out_off', 'wbuf_bytes',
         'mount', 'username', 'user_agent', 'ntrip_version', 'protocol_type',
         'connection_id', 'client_info', 'ext_holder', 'ext_acquired',
         'is_external', 'gga_enabled', 'gga_buf',
@@ -92,6 +100,9 @@ class Session:
         'bytes_in', 'bytes_out', 'bytes_reported',
         'closing', 'close_after_flush', 'registered_events',
         'slow_since', 'auth_queued_at',
+        # S1 源站交接：本进程已从 socket 读走的原始字节（只在"要把这个
+        # 源站交给 pin shard"时填，其余时候恒为 None）。
+        'handshake_raw',
         # 写路径诊断计数器（§9.5 的假设验证）。__slots__ 下不能临时加属性，
         # 所以即使不需要统计也要占位——每个 int 常驻 8 字节，12k 连接 = 384KB，
         # 可以接受；只在 `[io] stats_write_path = true` 时才递增。
@@ -116,6 +127,9 @@ class Session:
         # 写队列是 **bytes 引用队列**（不是拼接的大 buffer）：
         # 扇出时同一批 RTCM 块被 N 个客户端共享，append 只加引用不加拷贝。
         self.out_queue = deque()
+        # 与 out_queue 一一对应的时间戳，用来计算最老待发数据的年龄。
+        # 只记录队首/每块时间，不复制 RTCM 内容。
+        self.out_times = deque()
         self.out_off = 0               # 队首已写出的偏移
         self.wbuf_bytes = 0            # 队列里尚未写出的字节数（增量维护，不每次求和）
 
@@ -137,6 +151,10 @@ class Session:
         self.connected_at = time.monotonic()
         self.last_activity = self.connected_at
         self.auth_queued_at = 0.0      # 投进认证池的时刻（握手排队耗时打点）
+        # 分片：源站落错 shard 时要把"已读到的原始握手字节"连同 fd 一起交给
+        # pin shard，否则对面得从头再读一遍（客户端不会重发）。只有
+        # `shards>1` 且本进程不是 pin 时才填，其余时候恒为 None。
+        self.handshake_raw = None
 
         self.bytes_in = 0
         self.bytes_out = 0
@@ -192,8 +210,31 @@ class EpollNTRIPCaster:
     # 那时配置说 epoll、实现却是 thread，只有类属性说真话。
     io_mode = 'epoll'
 
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, idx: int = 0, shards: int = 1, bus=None):
         self.db_manager = db_manager
+
+        # ---- 分片身份（S1）----
+        # `shards=1` 时 idx=0、bus=None，下面所有分片分支都是死代码，
+        # 行为与改造前逐字节一致（这是回退闸门，不许为了"整洁"删掉判断）。
+        self.idx = int(idx)
+        self.shards = max(1, int(shards))
+        self._bus = bus
+        self._source_pin = int(getattr(config, 'IO_SOURCE_PIN', 0) or 0)
+        self._bus_batch = int(getattr(config, 'IO_BUS_BATCH', 64) or 64)
+        # 源站交接地：只有 pin shard 需要收（其它 shard 只发）。
+        self._handover_rx: Optional[socket.socket] = None
+        self._handover_tx: Optional[socket.socket] = None
+        self._handover_addr: Optional[bytes] = None
+        self.handover_sent = 0
+        self.handover_recv = 0
+        self.handover_failed = 0
+        # 是否"可能要把源站交出去"：预计算，避免每次握手都判三个条件
+        self._handover_out = (self.shards > 1 and self.idx != self._source_pin)
+        self._stats_next = 0.0
+        # master 请求回传字节流的挂载点集合（Web 的实时 RTCM 解析）。
+        # 只在有人点开面板时才非空：master 那边按"有没有订阅者"下发 TAP_ON。
+        self._taps: set = set()
+        self.tap_bytes = 0
 
         self.server_socket: Optional[socket.socket] = None
         self.selector: Optional[selectors.BaseSelector] = None
@@ -237,6 +278,26 @@ class EpollNTRIPCaster:
         self.idle_timeouts = 0
         self.kicked = 0
         self.slow_clients_kicked = 0
+        # 因"挂载点下线"被断开的订阅数。与 `kicked`（管理员/Web 主动踢）分开：
+        # 源站闪断时这个数会成批上涨，是"源站是不是在反复重连"的直接证据。
+        self.mount_offline_kicks = 0
+        # 按角色拆开的在线数（S1.5）。三个理由：
+        #   1. 源站与客户端共用总名额时，客户端占满会把源站挤下线（挂载点闪断
+        #      → 全量 404）。分开计数才能给源站留出预留名额。
+        #   2. master 要向 Web 报"在线用户数"，而它没有数据面；每 shard 报一份
+        #      O(1) 的计数，比让 master 每秒遍历 12k 会话便宜一个数量级。
+        #   3. `len(self._username_live)` 是"在线账号数"（同账号多连接只算一个），
+        #      与 `connection.get_statistics()` 的 total_users 同口径。
+        # 全部只在 reactor 线程改，不需要锁。
+        self.source_connections = 0
+        self.client_connections = 0
+        self._username_live: Dict[str, int] = {}
+        #: 下行累计字节（本 shard）。O(1) 递增，供每秒 STATS 上报用；
+        #: 不能靠遍历 Session 求和（12k 条 × 1 Hz = 白给）。
+        self.total_bytes_out = 0
+        # 队列年龄样本只保留最近 4096 个，避免统计本身成为新的内存热点。
+        self._queue_age_samples = deque(maxlen=4096)
+        self.queue_age_max_ms = 0.0
         # 握手排队耗时（W7.1）：源站被客户端风暴饿死的唯一直接证据。
         # 只留 max + 分档计数，不采样明细——热路径上不能分配对象。
         self.auth_wait_max = 0.0
@@ -250,6 +311,7 @@ class EpollNTRIPCaster:
         self._next_stats_flush = 0.0
         self._prev_close_hook = None
         self._stopping = False
+        self.crashed = False            # 主循环是否异常退出（分片监督用）
         self._shutdown_grace = None     # None = 取 [io] shutdown_grace
 
         # ---- 写路径诊断（§9.5） ----
@@ -315,6 +377,13 @@ class EpollNTRIPCaster:
     def start(self):
         """启动 reactor（阻塞，占住调用线程）。"""
         try:
+            # 顺序有讲究：**总线与交接地必须先于 listener**。
+            # listener 一 listen()，内核就开始把连接分进来；此时若源站落到
+            # 本 shard 而 `.fd.<pin>` 还没 bind，`_handover_source` 会拿到
+            # ECONNREFUSED → 直接回 503 → 接收机按 2/4/12/22s 退避重连，
+            # 现场表现是"刚启动那几秒挂载点怎么都上不来"。
+            self.selector = selectors.DefaultSelector()
+            self._setup_bus()
             self._setup_listener()
             self._setup_wakeup()
             self._setup_auth_pool()
@@ -325,6 +394,9 @@ class EpollNTRIPCaster:
             self._loop()
         except Exception as exc:
             self.running = False
+            # 给分片监督用：主循环抛异常和"被 stop() 正常停"是两件事，
+            # 子进程退出码要能区分，否则监督循环会把崩溃当成正常退出。
+            self.crashed = True
             log_error(f"reactor 主循环异常: {exc}", exc_info=True)
         finally:
             try:
@@ -371,7 +443,7 @@ class EpollNTRIPCaster:
                     continue
                 # force=True：停机必须无视写退避，否则退避窗口内的会话
                 # 会被跳过，末帧就丢在队列里了（E01 要求末帧不滞留）。
-                self._flush_out(sess, force=True)
+                self._flush_out(sess, force=True, check_backpressure=False)
                 if not sess.closing and sess.out_queue:
                     pending += sess.wbuf_bytes
             if pending == 0:
@@ -417,6 +489,13 @@ class EpollNTRIPCaster:
         port = config.NTRIP_PORT
         backlog = int(getattr(config, 'IO_LISTEN_BACKLOG', 4096) or 4096)
 
+        # 分片：每个 shard 一个独立 listener，内核按四元组哈希把新连接分过来。
+        # backlog 取 1/N：每个 socket 有**自己**的 accept 队列，somaxconn 约束
+        # 的是单 socket 上限而不是总和，所以 N 个 socket 各拿 1/N 与单进程
+        # 的容量等价（同时也守住了 somaxconn 的 clamp 检查）。
+        if self.shards > 1:
+            backlog = max(1024, backlog // self.shards)
+
         # listen(2) 的 backlog 会被内核 clamp 到 net.core.somaxconn，而超额部分
         # 静默生效为 0 —— 用户以为设了 65535，实际 accept 队列只有 4096。
         # 12,000 个客户端在重连风暴里 15 秒内涌入时，超出部分会被丢 SYN，
@@ -435,18 +514,32 @@ class EpollNTRIPCaster:
             pass
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # SO_REUSEPORT 必须在 bind 之前设置，且所有 socket 属同一 euid。
+        # 少了它，第二个 shard 直接 EADDRINUSE —— 而且报错在子进程里，
+        # 父进程只能看到"shard 反复重启"，很难一眼看出原因。
+        if self.shards > 1:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except (AttributeError, OSError) as exc:
+                log_error(f"SO_REUSEPORT 不可用（{exc}），分片无法接入")
+                raise
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setblocking(False)
         sock.bind((host, port))
         sock.listen(backlog)
 
         self.server_socket = sock
-        self.selector = selectors.DefaultSelector()
+        # selector 通常已由 `start()` 提前建好（总线要先注册进去），
+        # 这里只兜底——直接调 `_setup_listener()` 的单元测试不会走 start()。
+        if self.selector is None:
+            self.selector = selectors.DefaultSelector()
         self.selector.register(sock, selectors.EVENT_READ, ('listen', None))
 
         log_system_event(
             f"NTRIP reactor 已启动，监听 {host}:{port}，"
             f"IO 模型={config.IO_MODE}，backlog={backlog}"
+            + (f"，shard={self.idx}/{self.shards}（SO_REUSEPORT）"
+               if self.shards > 1 else "")
         )
 
     def _setup_wakeup(self):
@@ -455,6 +548,66 @@ class EpollNTRIPCaster:
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
         self.selector.register(self._wake_r, selectors.EVENT_READ, ('wakeup', None))
+
+    # ==================== 跨进程总线（S1） ====================
+
+    def _setup_bus(self):
+        """把总线读端与"源站交接地"注册进 selector。
+
+        两个通道分开的理由：交接地要带 `SCM_RIGHTS` 附属数据，而总线是纯数据
+        帧；混在一个 socket 上会让 `recv_batch` 每轮都做一次 `recvmsg` 解析
+        ancillary，且传 fd 时的缓冲区要求完全不同。分开后总线热路径保持
+        `recv()` + `struct.unpack_from`，没有多余分支。
+        """
+        if self.shards <= 1:
+            return
+
+        if self._bus is not None:
+            try:
+                rx = self._bus.reader()
+            except AttributeError:
+                rx = None
+            if rx is not None:
+                self.selector.register(rx, selectors.EVENT_READ, ('bus', None))
+            # 数据入口收敛在 forwarder.upload_data；把它拉到总线上，
+            # 源站帧才会流向其它 shard。
+            forwarder.set_bus(self._bus)
+
+        ns = getattr(self._bus, 'namespace', '') if self._bus is not None else ''
+        if not ns:
+            log_warning("分片模式下没有总线：跨 shard 数据/挂载点视图不可用"
+                        "（源站落到非 pin shard 会被拒绝）")
+            return
+
+        pin = self._source_pin
+        # 交接地地址里带 **接收方** idx：多实例（压测双开）互不干扰。
+        self._handover_addr = (
+            '\0' + ns + '.fd.' + str(pin)).encode('utf-8')
+
+        if self._handover_out:
+            # 非 pin shard 只发不收：一个不绑定的 dgram socket 足够。
+            # 不绑定是刻意的——绑了就会占用 `.fd.<idx>`，而同一个 abstract
+            # 地址不能被两个 socket 同时 bind（重启时旧 socket 还没回收就会
+            # EADDRINUSE，现象是"重启后源站永远 503"）。
+            tx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            tx.setblocking(False)
+            self._handover_tx = tx
+            log_system_event(
+                f"shard {self.idx}/{self.shards} 就绪：源站将交接给 shard {pin}")
+            return
+
+        # pin shard：收交接。地址里带自己的 idx（=pin）。
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        try:
+            sock.bind(('\0' + ns + '.fd.' + str(self.idx)).encode('utf-8'))
+        except OSError as exc:
+            log_error(f"源站交接地 bind 失败（{exc}），跨 shard 源站注册将失败")
+            sock.close()
+            return
+        self._handover_rx = sock
+        self.selector.register(sock, selectors.EVENT_READ, ('handover', None))
+        log_system_event(f"源站交接地已就绪（shard {self.idx} 接收 SOURCE 交接）")
 
     def _wake(self):
         w = self._wake_w
@@ -512,6 +665,24 @@ class EpollNTRIPCaster:
             self._close_socket(self._wake_w)
             self._wake_w = None
 
+        # 分片通道：selector 马上要关，先把端口摘下来；socket 本身由 Bus 持有，
+        # 这里只关交接地（它归 reactor 所有）。
+        if self._handover_rx is not None:
+            try:
+                self.selector.unregister(self._handover_rx)
+            except (KeyError, ValueError, AttributeError):
+                pass
+            self._close_socket(self._handover_rx)
+            self._handover_rx = None
+        if self._handover_tx is not None:
+            self._close_socket(self._handover_tx)
+            self._handover_tx = None
+        if self.shards > 1:
+            # 必须在退出前摘掉：否则下一个进程（重启）会从总线上收到旧实例
+            # 留下的 STATS / DATA。forwarder 侧的 bus 引用一并清掉，
+            # 保证"进程里还有 bus 但 reactor 已经不在"时不会往死通道发数据。
+            forwarder.set_bus(None)
+
         if self.selector is not None:
             try:
                 self.selector.close()
@@ -562,6 +733,10 @@ class EpollNTRIPCaster:
                     self._on_listen_readable()
                 elif kind == 'wakeup':
                     self._drain_wakeup()
+                elif kind == 'bus':
+                    self._on_bus_readable()
+                elif kind == 'handover':
+                    self._on_handover_readable()
                 else:
                     self._on_session_event(sess, mask)
 
@@ -586,6 +761,280 @@ class EpollNTRIPCaster:
             pass
         except OSError:
             pass
+
+    # ==================== 跨进程总线（S1） ====================
+
+    def _on_bus_readable(self):
+        """总线读事件：远端 shard 的源站帧 + 挂载点视图变更。
+
+        纪律一：**收到什么都不回发**。否则 N 个 shard 会把同一帧转发成 N² 份。
+        纪律二：`origin='bus'` 送进 forwarder，它自己不会再发布、也不再计统计。
+        """
+        bus = self._bus
+        if bus is None:
+            return
+        frames = bus.recv_batch(self._bus_batch)
+        if not frames:
+            return
+
+        cluster = self._cluster
+        apply_on = getattr(cluster, 'apply_mount_on', None)
+        apply_off = getattr(cluster, 'apply_mount_off', None)
+        apply_snap = getattr(cluster, 'apply_snap', None)
+
+        for kind, _shard, _seq, payload, mount in frames:
+            if kind == ntrip_bus.KIND_DATA:
+                # `bytes()` 这一份拷贝省不掉：RingBuffer 会长期持有这块内存，
+                # 而 memoryview 只是 dgram 接收缓冲的视图（buf 生命周期不可控）。
+                try:
+                    forwarder.upload_data(mount, bytes(payload), origin='bus')
+                except Exception as exc:
+                    log_error(f"挂载点 {mount} 写入转发器失败(总线): {exc}")
+                    continue
+                # 本线程不会再有人替它扇出（`_on_fanout_notify` 对 reactor
+                # 线程是空操作），必须自己推一次，否则数据要等 100ms 兜底。
+                self._fanout(mount)
+            elif kind == ntrip_bus.KIND_MOUNT_ON:
+                if apply_on is None:
+                    continue
+                name, rest = ntrip_bus.split_name(payload)
+                if not name:
+                    continue
+                ip = bytes(rest).decode('utf-8', 'replace')
+                apply_on(name.decode('utf-8', 'replace'), ip)
+            elif kind == ntrip_bus.KIND_MOUNT_OFF:
+                if apply_off is None:
+                    continue
+                name, _reason = ntrip_bus.split_name(payload)
+                if not name:
+                    continue
+                mount_name = name.decode('utf-8', 'replace')
+                apply_off(mount_name)
+                # 本 shard 的收尾必须自己做：pin 的 `_drop_mount_subscribers`
+                # 只覆盖它自己那 1/N 订阅者。这里不直接踢，先排 1.5s ——
+                # 接收机重连常在 1s 内，立刻踢会让下游掉一次固定解。
+                try:
+                    local_buf = forwarder.get_forwarder().mount_buffers.get(mount_name)
+                except Exception:
+                    local_buf = None
+                self._schedule_mount_down(mount_name, local_buf)
+            elif kind == ntrip_bus.KIND_SNAP:
+                if apply_snap is None:
+                    continue
+                raw = bytes(payload)
+                names = [n.decode('utf-8', 'replace')
+                         for n in raw.split(b'\n') if n]
+                # `apply_snap` 返回被移除的挂载点：SNAP 是 1 Hz 全量权威视图，
+                # 只靠 MOUNT_OFF 会漏（那一帧丢了/发送时对端还没 bind），
+                # 漏掉的后果就是本 shard 上永远挂着一条死订阅。
+                removed = apply_snap(names)
+                for gone in (removed or ()):
+                    try:
+                        local_buf = forwarder.get_forwarder().mount_buffers.get(gone)
+                    except Exception:
+                        local_buf = None
+                    self._schedule_mount_down(gone, local_buf)
+            elif kind == ntrip_bus.KIND_TAP_ON:
+                name, _rest = ntrip_bus.split_name(payload)
+                if not name:
+                    continue
+                tap = name.decode('utf-8', 'replace')
+                if tap not in self._taps:
+                    self._taps.add(tap)
+                    log_debug(f"master 请求回传 [{tap}] 的字节流（Web 实时解析）")
+            elif kind == ntrip_bus.KIND_TAP_OFF:
+                name, _rest = ntrip_bus.split_name(payload)
+                if not name:
+                    continue
+                self._taps.discard(name.decode('utf-8', 'replace'))
+            elif kind == ntrip_bus.KIND_MOUNT_KICK:
+                # Web 上删了/改了挂载点：数据库已经变了，本地这条源站还连着的话
+                # 会继续往一个"注册表里不存在"的名字推流，客户端订阅新名字却 404。
+                # 只有持有源站的 shard 能真断（socket 在它的 reactor 里）。
+                name, rest = ntrip_bus.split_name(payload)
+                if not name:
+                    continue
+                mount_name = name.decode('utf-8', 'replace')
+                reason = bytes(rest).decode('utf-8', 'replace') or 'kicked_by_admin'
+                self._do_mount_kick(mount_name, reason)
+            elif kind == ntrip_bus.KIND_SHUTDOWN:
+                log_system_event("收到总线停机信号，reactor 准备退出")
+                self.stop()
+            # KIND_STATS 只发给 master，shard 收到即丢（配置错/旧实例残留）
+
+    def _on_handover_readable(self):
+        """pin shard 收别的 shard 交接来的源站连接（fd + 已读前缀）。"""
+        sock = self._handover_rx
+        if sock is None:
+            return
+        for _ in range(8):
+            try:
+                msg, ancdata, _flags, _addr = sock.recvmsg(
+                    65536, socket.CMSG_SPACE(4 * 4))
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError as exc:
+                log_warning(f"接收源站交接失败: {exc}")
+                return
+
+            fds = []
+            for level, ctype, cdata in ancdata:
+                if level != socket.SOL_SOCKET or ctype != socket.SCM_RIGHTS:
+                    continue
+                arr = array.array('i')
+                usable = len(cdata) - (len(cdata) % arr.itemsize)
+                arr.frombytes(cdata[:usable])
+                fds.extend(arr)
+            if not fds:
+                log_warning("收到源站交接帧但没有 fd（发送侧写错了？）")
+                continue
+            self._adopt_handover(fds[0], bytes(msg))
+            # 协议上一条消息只带一个 fd；多出来的必须立刻关，否则泄漏
+            for extra in fds[1:]:
+                try:
+                    os.close(extra)
+                except OSError:
+                    pass
+
+    def _adopt_handover(self, fd: int, prefix: bytes):
+        """把交接来的 fd 变成本进程的会话，走原来的握手状态机。"""
+        try:
+            conn = socket.socket(fileno=fd)
+        except OSError as exc:
+            log_error(f"接管源站 fd={fd} 失败: {exc}")
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return
+
+        # `socket(fileno=)` 只接管 fd，不复制 socket 选项 —— 选项属于
+        # file description，交接时一起过来了，不需要也不应该重设。
+        conn.setblocking(False)
+        try:
+            addr = conn.getpeername()
+        except OSError:
+            addr = ('unknown', 0)
+
+        if not self._cluster.admit(self.active_connections):
+            self.rejected_connections += 1
+            self._close_socket(conn)
+            return
+
+        sess = self._accept_session(conn, addr, prefix=prefix)
+        if sess is None:
+            return
+        self.handover_recv += 1
+
+        result = ntrip_protocol.parse_handshake(bytes(sess.inbuf),
+                                               _HANDSHAKE_MAX_BYTES)
+        if not result.complete or not result.ok:
+            log_warning(f"交接来的源站握手不完整/非法，断开 {addr}")
+            self.handover_failed += 1
+            self._release_session(sess, reason='handover_bad_handshake')
+            return
+
+        if (result.method or '').upper() not in ('SOURCE', 'POST'):
+            # 不是源站却走了交接通道：发送侧判定错了（或版本不一致）。
+            # 不猜，直接关——按客户端继续跑会让两个 shard 都认为自己是主人。
+            log_warning(f"交接来的连接不是 SOURCE（{result.method}），断开 {addr}")
+            self.handover_failed += 1
+            self._release_session(sess, reason='handover_not_source')
+            return
+
+        log_info(f"已接管源站连接 {addr}（来自其它 shard，"
+                 f"前缀 {len(prefix)}B，挂载点 {result.mount}）")
+        self._on_handshake_parsed(sess, result)
+
+    def _handover_source(self, sess: Session, raw: bytes):
+        """非 pin shard：把这个源站的 fd 连同已读前缀交给 pin shard。
+
+        **必须先 sendmsg 再关**：SCM_RIGHTS 是在 sendmsg 里把 fd 复制进
+        对端 skb，之后本进程关掉自己的副本不影响对端。顺序反了就变成
+        "交出去一个已经关掉的 fd"。
+        """
+        tx = self._handover_tx
+        addr = self._handover_addr
+        if tx is None or addr is None or not raw:
+            self.handover_failed += 1
+            log_error(f"源站交接通道不可用，拒绝 {sess.addr}（挂载点 {sess.mount}）")
+            self._reject_handshake(sess, sess.ntrip_version or '1.0', 503,
+                                   "Server busy, retry later",
+                                   sess.protocol_type or 'ntrip1_0')
+            return
+
+        fds = array.array('i', [sess.fd])
+        try:
+            tx.sendmsg([raw], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)],
+                       0, addr)
+        except OSError as exc:
+            self.handover_failed += 1
+            log_error(f"源站交接发送失败（{exc}），拒绝 {sess.addr}")
+            self._reject_handshake(sess, sess.ntrip_version or '1.0', 503,
+                                   "Server busy, retry later",
+                                   sess.protocol_type or 'ntrip1_0')
+            return
+
+        self.handover_sent += 1
+        log_info(f"源站已交接给 shard {self._source_pin}: "
+                 f"{sess.addr[0]} 挂载点 {sess.mount}（前缀 {len(raw)}B）")
+        # 交接成功后本进程立刻放手：fd 已复制到对端，继续留着会让同一个
+        # 源站在两个 shard 里各有一个会话（双读、帧交错）。
+        self._release_session(sess, reason='source_handover')
+
+    # ==================== 名额（S1.5：源站不许被客户端挤掉） ====================
+
+    def _source_reserve(self) -> int:
+        """源站预留名额（**不从客户端配额里扣两次**，总上限仍是 connection_limit）。
+
+        没有它的时候，12,000 个订阅把某个 shard 的名额占满，源站重连就
+        连不进来 —— 现象是"压测一切正常，源站一重启挂载点就再也不上线"，
+        然后全量订阅变 404，而日志里只有一行 accept 拒绝。
+
+        默认值按分片后的单 shard 上限算（min(16, max(2, limit//50))）：
+        工程上一个 caster 的同机源站数量是"个位数"，16 足够冗余；
+        按比例而不是写死，是为了小配置（limit=200 的嵌入式）也不至于
+        把一半名额让给不可能存在的源站。
+        """
+        fixed = int(getattr(config, 'IO_SOURCE_RESERVE', 0) or 0)
+        if fixed > 0:
+            return fixed
+        limit = max(1, int(self._cluster.connection_limit()))
+        return max(2, min(16, limit // 50))
+
+    def _client_limit(self) -> int:
+        """客户端可用名额 = 本 shard 上限 - 源站预留。
+
+        只在**握手完成、确认是客户端**之后判（见 `_finish_client`）。
+        accept 阶段仍然只判 `admit(active)`（总数上限），否则源站在
+        握手前无法与客户端区分，会被同一道门误杀。
+        """
+        return max(1, int(self._cluster.connection_limit()) - self._source_reserve())
+
+    def _admit_client(self) -> bool:
+        return self.client_connections < self._client_limit()
+
+    def _admit_source(self) -> bool:
+        return self.source_connections < self._source_reserve()
+
+    def _count_client(self, sess: Session):
+        """客户端登记成功：计数 +1（只在这里与 `_release_session` 改这两个数）。"""
+        self.client_connections += 1
+        if sess.username:
+            self._username_live[sess.username] = \
+                self._username_live.get(sess.username, 0) + 1
+
+    def _uncount_client(self, sess: Session):
+        self.client_connections -= 1
+        if self.client_connections < 0:      # 防御：计数错位的唯一兜底
+            self.client_connections = 0
+        name = sess.username
+        if name:
+            left = self._username_live.get(name, 0) - 1
+            if left > 0:
+                self._username_live[name] = left
+            else:
+                self._username_live.pop(name, None)
 
     # ==================== 监听与接入（W2.1） ====================
 
@@ -616,21 +1065,30 @@ class EpollNTRIPCaster:
 
             self._accept_session(conn, addr)
 
-    def _accept_session(self, conn: socket.socket, addr: tuple):
+    def _accept_session(self, conn: socket.socket, addr: tuple,
+                        prefix: bytes = b'') -> Optional['Session']:
+        """登记一条已 accept（或已从别的 shard 交接来）的会话。
+
+        返回 Session；登记失败返回 None。`prefix` 是"本进程之外已经从这个
+        socket 读走的字节"——交接场景下它对端不会重发，必须原样塞回 `inbuf`。
+        """
         conn.setblocking(False)
         try:
             fd = conn.fileno()
         except OSError:
             self._close_socket(conn)
-            return
+            return None
         if fd < 0:
             self._close_socket(conn)
-            return
+            return None
 
         self._configure_socket(conn)
         self._configure_keepalive(conn)
 
         sess = Session(sock=conn, addr=addr, fd=fd)
+        if prefix:
+            sess.inbuf = bytearray(prefix)
+            sess.bytes_in += len(prefix)
         self._sessions[fd] = sess
         self.total_connections += 1
         self.active_connections += 1
@@ -640,9 +1098,10 @@ class EpollNTRIPCaster:
         except (KeyError, ValueError) as exc:
             log_error(f"注册连接 {addr} 失败: {exc}")
             self._release_session(sess, reason='register_failed')
-            return
+            return None
 
         log_debug(f"新连接 {addr} fd={fd} 等待握手")
+        return sess
 
     @staticmethod
     def _configure_socket(sock: socket.socket):
@@ -651,13 +1110,10 @@ class EpollNTRIPCaster:
         **TCP_NODELAY**：RTK 是低频小包（~800B / 200ms），Nagle 会把它们攒到
         MSS 或 ACK 返回才发，白白增加 40ms 级延迟。接收机对延迟敏感，必须关。
 
-        **SO_RCVBUF / SO_SNDBUF**：这是 794MB 机器能不能撑住 12,000 连接的
+        **SO_RCVBUF / SO_SNDBUF**：这是 794MB 机器能不能撑住大连接数的
         决定性一项。Linux 默认 tcp_rmem 中间值是 128KB、tcp_wmem 是 16KB，
-        而 socket 缓冲属于**内核态不可回收内存**：
-            12,000 × (128KB + 16KB) ≈ 1.7GB
-        进程 RSS 里一个字节都看不到，OOM 时才发现。显式设成 16KB/16KB 后
-        这部分降到 ~380MB（内核会按 2 倍记账，实际各 32KB）。
-        订阅者只发一个 GET 头、之后纯下行，16KB 收缓冲绰绰有余。
+        而 socket 缓冲属于**内核态不可回收内存**。当前默认保留 16KB 接收
+        缓冲给源站突发，客户端发送缓冲使用 8KB。
         """
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -763,6 +1219,24 @@ class EpollNTRIPCaster:
                                    protocol_type=result.protocol_type or 'ntrip1_0')
             return
 
+        # ---- 分片：源站必须落在 pin shard ----
+        # 判定放在**认证之前**：交接后由 pin shard 做注册，本进程既不碰 DB
+        # 也不占名额。注意不能靠回 503 让接收机重试——它的退避表是
+        # 2/4/12/22s，一次落错就是十几秒的挂载点空白，订阅端全变 404。
+        if self._handover_out and (result.method or '').upper() in ('SOURCE', 'POST'):
+            raw = bytes(sess.inbuf)
+            sess.handshake_raw = raw
+            self._handover_source(sess, raw)
+            return
+
+        self._on_handshake_parsed(sess, result)
+
+    def _on_handshake_parsed(self, sess: Session, result):
+        """握手头已完整（本地读到 / 从别的 shard 交接来）→ 进入业务分派。
+
+        抽成独立方法是因为源站交接要用它：pin shard 收到 fd + 已读前缀后，
+        走的是**完全相同**的后续流程，业务代码零分支。
+        """
         # 头已完整：释放 inbuf，尾随字节单独交给数据通道
         trailing = result.trailing
         sess.inbuf = bytearray()
@@ -941,9 +1415,24 @@ class EpollNTRIPCaster:
                 protocol_type=sess.protocol_type), close_after=True)
             return
 
+        # 源站预留名额：客户端把 `_client_limit()` 占满之后，这里仍然有位置。
+        # 判定放在接管检查**之后**：同 IP 重连时旧会话已经在 `_take_over_source`
+        # 里释放（它同步等待 reactor 执行），计数是准的，不会把重连误拒。
+        if not self._admit_source():
+            self.rejected_connections += 1
+            self._rollback_decision(decision, role='source', sock=sess.sock)
+            log_warning(f"源站被拒 {sess.addr}: 源站名额已满 "
+                        f"({self.source_connections}/{self._source_reserve()})，"
+                        f"mount={decision.mount}")
+            self._queue_out(sess, ntrip_response.error_response(
+                sess.ntrip_version, 503, "Server busy, retry later",
+                protocol_type=sess.protocol_type), close_after=True)
+            return
+
         sess.role = 'source'
         sess.state = 'source_stream'
         sess.mount_connection_established = True
+        self.source_connections += 1
         sess.last_activity = time.monotonic()
         self._source_by_mount[sess.mount] = sess
 
@@ -988,6 +1477,16 @@ class EpollNTRIPCaster:
             forwarder.upload_data(sess.mount, data)
         except Exception as exc:
             log_error(f"挂载点 {sess.mount} 写入转发器失败: {exc}", exc_info=True)
+
+        # Web 的"实时 RTCM 解析"面板需要原始字节：master 没有数据面，
+        # 只能在我们这里多抄一份给它。**按需**回传（`_taps` 由 master 下发），
+        # 没人看面板时这条路径零开销 —— 否则每个挂载点都要多一次跨进程拷贝。
+        if self._taps and sess.mount in self._taps and self._bus is not None:
+            try:
+                self._bus.publish_tap_data(sess.mount, data)
+                self.tap_bytes += len(data)
+            except Exception as exc:
+                log_debug(f"回传解析数据失败 [{sess.mount}]: {exc}")
 
     # ==================== 下载客户端（W2.4 / W4.1） ====================
 
@@ -1065,9 +1564,25 @@ class EpollNTRIPCaster:
             self._queue_out(sess, decision.response, close_after=True)
             return
 
+        # 名额判定的**唯一权威点**：等到认证结果回来时，另一个连接可能已经
+        # 把这几个名额用掉了（认证池是异步的，入口处的判定必然滞后）。
+        # 在这里拒的代价只是一次 503，比"接受了却挤掉源站"小得多。
+        if not self._admit_client():
+            self.rejected_connections += 1
+            self._rollback_decision(decision, role='client')
+            log_reject_sampled(
+                ('client_quota', decision.mount),
+                f"订阅被拒 {sess.addr}: 客户端名额已满 "
+                f"({self.client_connections}/{self._client_limit()})")
+            self._queue_out(sess, ntrip_response.error_response(
+                sess.ntrip_version, 503, "Server busy, retry later",
+                protocol_type=sess.protocol_type), close_after=True)
+            return
+
         sess.role = 'client'
         sess.state = 'client_stream'
         sess.connection_id = decision.connection_id
+        self._count_client(sess)
         sess.client_info = decision.client_info
         sess.ext_acquired = decision.ext_acquired
         sess.ext_holder = decision.ext_holder
@@ -1308,6 +1823,7 @@ class EpollNTRIPCaster:
         if not data:
             return
         sess.out_queue.append(data)
+        sess.out_times.append(time.time())
         sess.wbuf_bytes += len(data)
 
     def _append_refs(self, sess: Session, refs):
@@ -1317,17 +1833,21 @@ class EpollNTRIPCaster:
         旧实现每秒复制 16.8MB；这里复制 0 字节，只增加引用计数。
         """
         q = sess.out_queue
+        out_times = sess.out_times
+        now = time.time()
         total = 0
-        for _ts, data in refs:
+        for ts, data in refs:
             if data:
                 q.append(data)
+                out_times.append(ts if ts and ts > 0 else now)
                 total += len(data)
         if not total:
             return
         sess.wbuf_bytes += total
         self._enforce_backpressure(sess)
 
-    def _flush_out(self, sess: Session, origin: str = '', force: bool = False):
+    def _flush_out(self, sess: Session, origin: str = '', force: bool = False,
+                   check_backpressure: bool = True):
         """尽可能把写队列写进内核；写不完就挂 EPOLLOUT 等下次机会。
 
         LT（水平触发）语义下的两条铁律，漏任何一条都会出事：
@@ -1363,6 +1883,14 @@ class EpollNTRIPCaster:
             if self._stats_write_path:
                 sess.empty_flushes += 1
             return
+
+        # 队列年龄和字节上限都必须在写入前检查：旧历元不能继续发出去。
+        # 停机排空（`check_backpressure=False`）是例外：这时"踢慢客户端"没有
+        # 意义（马上全都要关），目标是末帧不滞留，而踢掉反而让队列直接消失。
+        if check_backpressure:
+            self._enforce_backpressure(sess)
+            if sess.closing:
+                return
 
         # 退避窗口内不再尝试。写监听此时已被摘掉（`_arm_write_backoff`），
         # 所以 EPOLLOUT 不会再来；这里拦住的是扇出与新数据到达时的主动
@@ -1412,9 +1940,15 @@ class EpollNTRIPCaster:
                 break
             sess.out_off += sent
             sess.bytes_out += sent
+            # 全局下行累计（master 的 Web 要显示"总流量"）。
+            # epoll 模式下写全在这里，`forwarder.stats['total_bytes_sent']`
+            # 只有 thread 模式的发送线程会累加 —— 分片跑 epoll，读那个字段
+            # 永远是 0，首页"总流量"会一直是 0 B。
+            self.total_bytes_out += sent
             sess.wbuf_bytes -= sent
             if sess.out_off >= len(chunk):
                 q.popleft()
+                sess.out_times.popleft()
                 sess.out_off = 0
 
         if q:
@@ -1433,6 +1967,7 @@ class EpollNTRIPCaster:
         sess.wbuf_bytes = 0
         sess.out_off = 0
         sess.slow_since = None
+        sess.out_times.clear()
         # 写通了就清零退避：下次卡住应该从最小档重新开始，
         # 不能让一次抖动留下 500ms 的持久惩罚。同时移出退避集合——
         # 这一处和 `_pump_write_retries` 里的 discard 都必须有：前者管
@@ -1506,65 +2041,66 @@ class EpollNTRIPCaster:
             self._flush_out(sess, 'retry', force=True)
 
     def _enforce_backpressure(self, sess: Session):
-        """积压超上限时按引用出队，保留最新窗口（对齐 `_flush_client` 语义）。
+        """应用积压超字节或时间预算时明确断开客户端。
 
-        旧实现是 `del pending[:dropped]` 并按字节切；这里按 **chunk 引用**
-        出队，保留字节数 ≥ `keep`。这是 G1 允许的唯一偏差来源：切点可能
-        落在 chunk 边界而非字节边界，偏差上限一个 chunk（记录在案）。
+        RTCM 是实时流，静默丢最老字节会让接收机在没有断线的情况下吃到
+        缺帧数据，比断线重连更难排查。这里保留 TCP 的 EAGAIN/EPOLLOUT
+        背压；只有应用队列本身超过预算时才主动结束会话，让接收机从最新
+        历元重新建立订阅。字节预算防止内存膨胀，时间预算防止发送几秒前
+        的旧历元。
         """
-        limit = int(getattr(config, 'CLIENT_PENDING_MAX_BYTES', 262144) or 262144)
-        if sess.wbuf_bytes <= limit:
+        limit = int(getattr(config, 'CLIENT_PENDING_MAX_BYTES', 32768) or 32768)
+        age_limit = float(getattr(config, 'CLIENT_PENDING_MAX_AGE_MS', 500) or 0)
+        age_ms = self._queue_age_ms(sess)
+        if sess.wbuf_bytes <= limit and (age_limit <= 0 or age_ms <= age_limit):
+            self._record_queue_age(age_ms)
             return
+        backlog = sess.wbuf_bytes
+        self._record_queue_age(age_ms)
+        self.slow_clients_kicked += 1
+        log_warning(
+            f"客户端 {sess.addr} 应用积压 {backlog}B/{age_ms:.0f}ms "
+            f"超过 {limit}B/{age_limit:.0f}ms，主动断开",
+            'ntrip')
+        self._release_session(sess, reason='slow_client')
 
-        keep = max(64 * 1024, limit // 2)
-        q = sess.out_queue
-        dropped = 0
-        while q and sess.wbuf_bytes > keep:
-            chunk = q[0]
-            first_len = len(chunk) - sess.out_off
-            if sess.wbuf_bytes - first_len < keep:
-                break          # 再丢就低于保留窗口了
-            q.popleft()
-            sess.out_off = 0
-            sess.wbuf_bytes -= first_len
-            dropped += first_len
+    @staticmethod
+    def _queue_age_ms(sess: Session) -> float:
+        """返回队首数据的年龄；队首时间戳与 out_queue 同步维护。"""
+        if not sess.out_times:
+            return 0.0
+        return max(0.0, (time.time() - sess.out_times[0]) * 1000.0)
 
-        if not dropped:
+    def _record_queue_age(self, age_ms: float) -> None:
+        if age_ms <= 0:
             return
+        self._queue_age_samples.append(age_ms)
+        if age_ms > self.queue_age_max_ms:
+            self.queue_age_max_ms = age_ms
 
-        forwarder.get_forwarder().stats['dropped_bytes'] = \
-            forwarder.get_forwarder().stats.get('dropped_bytes', 0) + dropped
-        if sess.client_info is not None:
-            sess.client_info['dropped_bytes'] = \
-                sess.client_info.get('dropped_bytes', 0) + dropped
-        log_debug(f"客户端 {sess.addr} 积压超限，丢弃最老 {dropped} 字节", 'ntrip')
+    def _queue_age_stats(self) -> dict:
+        """最近样本的队列年龄分位数，用于区分“建连慢”和“数据过期”。"""
+        samples = sorted(self._queue_age_samples)
+        if not samples:
+            return {
+                'queue_age_p50_ms': 0.0,
+                'queue_age_p95_ms': 0.0,
+                'queue_age_p99_ms': 0.0,
+                'queue_age_max_ms': round(self.queue_age_max_ms, 1),
+                'queue_age_samples': 0,
+            }
 
-        self._align_to_frame(sess)
+        def pct(p):
+            return round(samples[min(len(samples) - 1,
+                                      int(len(samples) * p))], 1)
 
-    def _align_to_frame(self, sess: Session):
-        """丢弃点对齐 RTCM 帧首（S3）。
-
-        只在**丢弃路径**调用一次 `find`：正常转发路径绝不能做帧解析，
-        那会给 hot path 加 O(N) 成本（与 §2.1.2 的核心瓶颈判断冲突）。
-        """
-        q = sess.out_queue
-        if not q:
-            return
-        head = q[0]
-        start = sess.out_off
-        if head[start:start + 1] == b'\xd3':
-            return
-        idx = head.find(b'\xd3', start)
-        if idx <= start:
-            return                      # 找不到 0xD3：退回字节级丢弃
-        skipped = idx - start
-        sess.out_off = idx
-        sess.wbuf_bytes -= skipped
-        fwd = forwarder.get_forwarder()
-        fwd.stats['dropped_bytes'] = fwd.stats.get('dropped_bytes', 0) + skipped
-        if sess.client_info is not None:
-            sess.client_info['dropped_bytes'] = \
-                sess.client_info.get('dropped_bytes', 0) + skipped
+        return {
+            'queue_age_p50_ms': pct(0.50),
+            'queue_age_p95_ms': pct(0.95),
+            'queue_age_p99_ms': pct(0.99),
+            'queue_age_max_ms': round(self.queue_age_max_ms, 1),
+            'queue_age_samples': len(samples),
+        }
 
     def _check_slow_client(self, sess: Session):
         """维护积压秒表（S1）：超水位记起点，回落到水位以下清零。
@@ -1572,9 +2108,9 @@ class EpollNTRIPCaster:
         **这里不做踢人判定**——一个被内核发送缓冲顶死的客户端根本不会有
         EPOLLOUT 事件，也就永远等不到下一次 `flush`。判定必须交给
         `_scan_timers`（见 `_enforce_slow_clients`），否则"只连不读"的
-        客户端会一直挂着，把 1MB 写缓冲永久占住。
+        客户端会一直挂着，把应用写缓冲永久占住。
         """
-        high = int(getattr(config, 'IO_WRITE_HIGH_WATER', 1048576) or 1048576)
+        high = int(getattr(config, 'IO_WRITE_HIGH_WATER', 32768) or 32768)
         if sess.wbuf_bytes <= high:
             sess.slow_since = None
             return
@@ -1584,14 +2120,14 @@ class EpollNTRIPCaster:
                       'ntrip')
 
     def _enforce_slow_clients(self, now: float):
-        """超水位且超宽限期 → 主动断连（S1）。
+        """兜底：超水位且超宽限期 → 主动断连。
 
-        阈值 1MB / 30s，**不照搬 millipede 的 16KB**：RTK 接收机被踢会失锁
-        重初始化，宁可多占一点内存也要给它追赶的时间。
-        thread 模式行为不变（仍然只丢不踢）。
+        正常扇出路径在 `_append_refs` 发现超过
+        `CLIENT_PENDING_MAX_BYTES` 时已经立即断开；这里只覆盖从其他路径
+        写进 `out_queue`、没有经过那次检查的会话。
         """
-        high = int(getattr(config, 'IO_WRITE_HIGH_WATER', 1048576) or 1048576)
-        grace = float(getattr(config, 'IO_SLOW_CLIENT_GRACE', 30) or 30)
+        high = int(getattr(config, 'IO_WRITE_HIGH_WATER', 32768) or 32768)
+        grace = float(getattr(config, 'IO_SLOW_CLIENT_GRACE', 10) or 10)
 
         expired = []
         for sess in self._sessions.values():
@@ -1895,6 +2431,15 @@ class EpollNTRIPCaster:
         if sess.mount and self._source_by_mount.get(sess.mount) is sess:
             del self._source_by_mount[sess.mount]
 
+        # 角色计数必须与"会话是否真的登记成功"配对，不能只看 role：
+        # `source_pending` / 认证被拒的会话从来没进过计数，减了就是负数。
+        # 源站的成功标志是 `mount_connection_established`，客户端是
+        # `connection_id`（都在 `_finish_*` 里与 `_count_*` 同时设置）。
+        if sess.role == 'source' and sess.mount_connection_established:
+            self.source_connections = max(0, self.source_connections - 1)
+        elif sess.role == 'client' and sess.connection_id:
+            self._uncount_client(sess)
+
         # 先摘 selector：之后的清理路径可能间接 close 这个 fd（例如
         # connection.remove_mount_connection），一旦 selector 里还留着旧登记，
         # fd 号被新连接复用时就会撞 key
@@ -1909,6 +2454,7 @@ class EpollNTRIPCaster:
             self._report_bytes(sess)
             # 释放写队列里堆着的 RTCM 引用（可能单个客户端就压着 1MB）
             sess.out_queue.clear()
+            sess.out_times.clear()
             sess.wbuf_bytes = 0
             sess.out_off = 0
 
@@ -1940,9 +2486,9 @@ class EpollNTRIPCaster:
                     dead_buffer = forwarder.get_forwarder().mount_buffers.get(sess.mount)
                 except Exception:
                     dead_buffer = None
-                if dead_buffer is not None:
-                    self._dead_buffers.append(
-                        (time.monotonic() + 1.5, sess.mount, dead_buffer))
+                # 无论有没有缓冲区都要排队：1.5s 后由 `_process_dead_buffers`
+                # 统一判定"它到底回来了没有"，再决定删缓冲区 + 踢订阅者。
+                self._schedule_mount_down(sess.mount, dead_buffer)
                 try:
                     # owner=sess.sock：迟到的清理绝不能删掉新源站的记录
                     connection.get_connection_manager().remove_mount_connection(
@@ -2046,6 +2592,252 @@ class EpollNTRIPCaster:
         self._process_dead_buffers(now)
         self._enforce_slow_clients(now)
         self._report_all_bytes(now)
+        if self.shards > 1:
+            self._publish_shard_stats(now)
+
+    def _publish_shard_stats(self, now: float):
+        """每秒向 master 上报本 shard 的统计 + （pin）全量挂载点快照。
+
+        为什么 S1 一定要带这条上报：master 进程根本没有数据面，它的
+        `get_performance_stats()` 永远是 0 连接。Web 上显示"0 条连接"
+        比"数字晚 1 秒"严重得多，所以宁可做一条最小可用的汇总。
+        """
+        bus = self._bus
+        if bus is None:
+            return
+        if now < self._stats_next:
+            return
+        self._stats_next = now + 1.0
+
+        # 下行累计字节：本 shard 自己维护的 O(1) 计数（见 `_flush_out`）。
+        # 别读 `forwarder.stats['total_bytes_sent']`：那是 thread 模式发送线程
+        # 的计数，epoll 模式下恒为 0。
+        sent_bytes = self.total_bytes_out
+
+        stats = {
+            'idx': self.idx,
+            'pid': os.getpid(),
+            'active': self.active_connections,
+            'total': self.total_connections,
+            'rejected': self.rejected_connections,
+            'accept_errors': self.accept_errors,
+            'handshake_timeouts': self.handshake_timeouts,
+            'idle_timeouts': self.idle_timeouts,
+            'kicked': self.kicked,
+            'slow_clients_kicked': self.slow_clients_kicked,
+            'mount_offline_kicks': self.mount_offline_kicks,
+            'handover_sent': self.handover_sent,
+            'handover_recv': self.handover_recv,
+            'handover_failed': self.handover_failed,
+            'mounts': list(self._source_by_mount),
+            # 角色拆分与用户数：master 没有连接管理器，Web 的"在线连接/在线账号/
+            # 总流量"三张卡片只能靠这三项汇总，否则分片模式下恒为 0。
+            'sources': self.source_connections,
+            'clients': self.client_connections,
+            'users': len(self._username_live),
+            'sent_bytes': sent_bytes,
+            'bus': bus.stats(),
+            # 本 shard 看到的所有挂载点订阅数（含别的 shard 拥有的挂载点）：
+            # master 没有客户端表，首页"每个挂载点几条连接"只能靠这里求和。
+            'subs': self._local_subs(),
+        }
+        stats.update(self._queue_age_stats())
+        # 刻意不调 `_write_path_stats()`：它要遍历全部会话（12k 时是 O(N)），
+        # 而 `_report_all_bytes` 每秒已经扫过一遍了。汇总只需要 O(1) 的累加量，
+        # 写路径明细仍由 SIGUSR1 dump 逐个 shard 取。
+
+        # 挂载点明细（STR 行、速率、字节数）只有 owner shard 有，且可能不止
+        # 一条帧能装下（挂载点多时）。分片上传，master 收齐才替换 —— 中途
+        # 替换会让 Web 的 STR 表在一秒里闪过一个残缺版本。
+        details = self._mount_details()
+        chunks = [details[i:i + _DETAIL_CHUNK]
+                  for i in range(0, len(details), _DETAIL_CHUNK)] or [[]]
+        for part, chunk in enumerate(chunks):
+            frame = dict(stats)
+            frame['mount_detail'] = chunk
+            if len(chunks) > 1:
+                frame['detail_part'] = part
+                frame['detail_parts'] = len(chunks)
+            bus.publish_stats(frame)
+
+        # 外部 relay 明细：只有 pin 跑 relay，但它拉回来的挂载点 Web 也要显示。
+        # 单独一帧（几百条 STRL 行可能几十 KB），不与明细抢同一个分帧逻辑。
+        if self.idx == self._source_pin and config.EXTERNAL_CASTER_ENABLED:
+            ext = self._external_rows()
+            if ext:
+                bus.publish_stats({'idx': self.idx, 'external_rows': ext,
+                                   'relays': self._relay_status()})
+
+        # 全量快照只由 pin shard 发：它是唯一能产生源站的进程
+        # （`_mounts` 里 pin 自己的条目就是本进程内存表的镜像）。
+        if self.idx == self._source_pin:
+            publish_snap = getattr(self._cluster, 'publish_snapshot', None)
+            if publish_snap is not None:
+                publish_snap()
+
+    def _local_subs(self) -> Dict[str, int]:
+        """本 shard 每个挂载点上的订阅者数（O(挂载点数)，不是 O(连接数)）。
+
+        读 `forwarder.clients` 的键和长度就够，不需要展开客户端列表。
+        持一次 `client_lock`：1 Hz 的代价，远小于遍历 12k 条会话。
+        """
+        try:
+            fw = forwarder.get_forwarder()
+            lock = getattr(fw, 'client_lock', None)
+            clients = fw.clients
+        except Exception:
+            return {}
+        out: Dict[str, int] = {}
+        try:
+            if lock is not None:
+                with lock:
+                    out = {m: len(v) for m, v in clients.items() if v}
+            else:
+                out = {m: len(v) for m, v in clients.items() if v}
+        except Exception:
+            return {}
+        return out
+
+    def _mount_details(self) -> list:
+        """本 shard **拥有源站**的挂载点明细（Web 的 STR 表/明细面板用）。
+
+        只报 owner 的那几个：非 owner 的 shard 没有源站，它的 MountInfo 也
+        不存在，硬造一个只会让 master 的明细表在多个 shard 之间来回覆盖。
+        """
+        out = []
+        now = time.time()
+        # 必须走 `get_connection_manager().get_mount_info()`：`connection`
+        # 模块只对少数几个方法做了模块级包装，`get_mount_info` 不在其中，
+        # 写成 `connection.get_mount_info` 会 AttributeError 然后被下面的
+        # try 吞掉 —— 现象是"明细永远是空列表，但挂载点列表有名字"。
+        try:
+            cm = connection.get_connection_manager()
+        except Exception:
+            return out
+        for mount in list(self._source_by_mount):
+            try:
+                info = cm.get_mount_info(mount)
+            except Exception:
+                info = None
+            if not info:
+                continue
+            detail = {
+                'mount_name': info.get('mount_name') or mount,
+                'ip_address': info.get('ip_address') or '',
+                'user_agent': info.get('user_agent') or '',
+                'protocol_version': info.get('protocol_version') or '',
+                'connect_time': info.get('connect_time'),
+                'connect_datetime': info.get('connect_datetime'),
+                'last_update': info.get('last_update'),
+                'station_id': info.get('station_id'),
+                'lat': info.get('lat'),
+                'lon': info.get('lon'),
+                'height': info.get('height'),
+                'country': info.get('country'),
+                'city': info.get('city'),
+                'total_bytes': info.get('total_bytes') or 0,
+                'total_messages': info.get('total_messages') or 0,
+                'data_rate': round(float(info.get('data_rate') or 0.0), 2),
+                'data_count': info.get('data_count') or 0,
+                'last_data_time': info.get('last_data_time'),
+                'status': info.get('status') or 'online',
+                'str_data': info.get('str_data') or '',
+                'initial_str_generated': bool(info.get('initial_str_generated')),
+                'final_str_generated': bool(info.get('final_str_generated')),
+                'uptime': round(now - float(info.get('connect_time') or now), 1),
+                'shard': self.idx,
+                '_ts': now,
+            }
+            out.append(detail)
+        return out
+
+    def _external_rows(self) -> list:
+        """外部 relay 的融合行（只传 Web 要显示的字段）。
+
+        别直接把 `get_fused_rows()` 整行塞进总线：里面含上游 URL、引用计数
+        之类的控制面字段，既没人看又把帧撑大。外部挂载点上千条时这一帧是
+        整个 STATS 里最大的一条。
+        """
+        try:
+            from . import external_caster
+            rows = external_caster.get_manager().get_fused_rows()
+        except Exception:
+            return []
+        out = []
+        for row in rows[:_EXTERNAL_ROW_LIMIT]:
+            try:
+                out.append({
+                    'mount': row.get('mount'),
+                    'source_name': row.get('source_name'),
+                    'str_line': row.get('str_line') or '',
+                    'lat': row.get('lat'),
+                    'lon': row.get('lon'),
+                    'data_rate': round(float(row.get('data_rate') or 0.0), 2),
+                    'data_count': row.get('data_count') or 0,
+                    'total_bytes': row.get('total_bytes') or 0,
+                    'status': row.get('status') or 'external',
+                })
+            except Exception:
+                continue
+        return out
+
+    def _relay_status(self) -> dict:
+        try:
+            from . import external_caster
+            return external_caster.get_manager().get_relay_status()
+        except Exception:
+            return {}
+
+    def _schedule_mount_down(self, mount: str, buf_obj=None):
+        """排队一次"挂载点下线"收尾（1.5s 后执行，见 `_process_dead_buffers`）。
+
+        1.5s 是给同 IP 重连留的窗口：接收机断线重连的间隔常在 1 秒内，
+        立刻踢订阅者会让下游看到一次无谓的断流（跑 RTK 的现场表现为
+        "固定解丢失"）。同一挂载点只排一次，MOUNT_OFF 与 SNAP 收缩会
+        指向同一次下线，重复排队等于白扫两遍会话表。
+        """
+        if not mount:
+            return
+        for _d, m, _b in self._dead_buffers:
+            if m == mount:
+                return
+        self._dead_buffers.append((time.monotonic() + 1.5, mount, buf_obj))
+
+    def _do_mount_kick(self, mount: str, reason: str = 'kicked_by_admin') -> None:
+        """master 下发的强制断开：源站 + 本地订阅者 + 缓冲区一起清。"""
+        src = self._source_by_mount.get(mount)
+        if src is not None:
+            self._source_by_mount.pop(mount, None)
+            log_system_event(f"挂载点 {mount} 被管理端强制下线（{reason}）")
+            self._release_session(src, reason=reason)
+        self._kick_mount_clients(mount, reason=reason)
+        self._taps.discard(mount)
+        try:
+            forwarder.remove_mount_buffer(mount)
+        except Exception:
+            pass
+
+    def _kick_mount_clients(self, mount: str, reason: str = 'mount_offline') -> int:
+        """断开本 shard 上订阅该挂载点的全部客户端（挂载点确实下线时）。
+
+        为什么必须有这一步：`connection.remove_mount_connection` 里的
+        `_drop_mount_subscribers` 只把 `client_info['closed']` 置 True，
+        而 `forwarder.drain_mount` 对 closed 的客户端是直接 `continue` ——
+        没有任何人再去看那个标记。结果订阅端会挂着一条"永远没有数据"的
+        连接，直到 `client_idle`（默认 600 秒）才被回收，接收机侧的表现
+        就是"网断了但没断，画面一直卡着"。
+
+        分片之后这件事必须由每个 shard 自己做：pin 里的 `_drop_mount_subscribers`
+        只覆盖本进程的 1/N 订阅者。
+        """
+        targets = [s for s in self._sessions.values()
+                   if s.role == 'client' and s.mount == mount]
+        for sess in targets:
+            self.mount_offline_kicks += 1
+            self._release_session(sess, reason=reason)
+        if targets:
+            log_info(f"挂载点 {mount} 已下线，断开本 shard 的 {len(targets)} 条订阅")
+        return len(targets)
 
     def _process_dead_buffers(self, now: float):
         if not self._dead_buffers:
@@ -2055,15 +2847,26 @@ class EpollNTRIPCaster:
             if now < deadline:
                 remaining.append((deadline, mount, buf_obj))
                 continue
+            # 权威判定：这个挂载点此刻是否仍然在线？
+            #   * pin shard —— 自己的内存表/视图说了算（同 IP 重连会重新登记）；
+            #   * 其它 shard —— 总线维护的本地视图说了算（MOUNT_ON/SNAP）。
+            # 只看缓冲区对象身份是不够的：源站重连后会复用同一个 RingBuffer，
+            # 身份校验通过就会把**新源站**的缓冲区删掉，并误踢它的订阅者。
+            try:
+                if self._cluster.mount_online(mount):
+                    log_debug(f"挂载点 {mount} 在 1.5s 内已重新上线，保留缓冲区与订阅")
+                    continue
+            except Exception:
+                pass
             try:
                 current = forwarder.get_forwarder().mount_buffers.get(mount)
-                # 对象身份校验：1.5s 内源站可能已重连，新缓冲区绝不能删
                 if current is not None and current is buf_obj:
                     forwarder.remove_mount_buffer(mount)
-                else:
-                    log_debug(f"挂载点 {mount} 已被新连接接管，跳过缓冲区清理")
             except Exception as exc:
                 log_warning(f"清理转发器缓冲区失败: {exc}")
+            # 缓冲区清掉之后才是踢人：顺序反了会出现"订阅断了但数据还在写"的
+            # 一瞬间，客户端重连上来可能读到上一轮的残留帧。
+            self._kick_mount_clients(mount)
         self._dead_buffers = remaining
 
     # ==================== 跨线程命令 ====================
@@ -2126,6 +2929,7 @@ class EpollNTRIPCaster:
             'idle_timeouts': self.idle_timeouts,
             'kicked': self.kicked,
             'slow_clients_kicked': self.slow_clients_kicked,
+            'mount_offline_kicks': self.mount_offline_kicks,
             'auth_workers': pool.workers if pool else 0,
             'auth_pending': pool.pending if pool else 0,
             'auth_rejected': pool.rejected if pool else 0,
@@ -2135,6 +2939,12 @@ class EpollNTRIPCaster:
             'connection_queue_size': pool.pending if pool else 0,
             'io_mode': 'epoll',
             'sessions': len(self._sessions),
+            # 角色拆分：源站被客户端挤下线时，这两个数会先于 active 报警
+            'sources': self.source_connections,
+            'clients': self.client_connections,
+            'client_limit': self._client_limit(),
+            'source_reserve': self._source_reserve(),
+            'users': len(self._username_live),
             # 握手排队（W7.1）：源站是否被客户端风暴饿死，看
             # `auth_wait_source_max_ms` 与 `auth_wait_over_1s`
             'auth_wait_max_ms': round(self.auth_wait_max * 1000, 1),
@@ -2143,6 +2953,20 @@ class EpollNTRIPCaster:
             'auth_wait_over_1s': self.auth_wait_over_1s,
             'auth_wait_over_5s': self.auth_wait_over_5s,
         }
+        stats.update(self._queue_age_stats())
+        if self.shards > 1:
+            # 分片诊断：`bus_drop` / `seq_gap` 必须为 0，`handover_failed`
+            # 必须为 0；`peer_missing` 只在启动期允许非 0（子进程按序号起）。
+            stats.update({
+                'shard_idx': self.idx,
+                'shards': self.shards,
+                'source_pin': self._source_pin,
+                'handover_sent': self.handover_sent,
+                'handover_recv': self.handover_recv,
+                'handover_failed': self.handover_failed,
+            })
+            if self._bus is not None:
+                stats['bus'] = self._bus.stats()
         if self._stats_write_path:
             stats.update(self._write_path_stats())
         if pool is not None:
@@ -2197,7 +3021,7 @@ class EpollNTRIPCaster:
             'waste_ratio': round(blocked / flush, 4) if flush else 0.0,
             # 背压丢弃量：`_enforce_backpressure` + `_align_to_frame` 累计。
             # 与 `bytes_out` 一起看才能区分"没送到内核"（内核 buffer 满）
-            # 和"在用户态就被丢了"（积压超 256KB 窗口）。
+            # 和"在用户态就被丢了"（应用积压超 32KB 窗口）。
             'dropped_bytes': int(
                 forwarder.get_forwarder().stats.get('dropped_bytes', 0) or 0),
             # 源站入站字节：客户端应收到的总量 = source_bytes_in × 订阅者数。
@@ -2220,6 +3044,7 @@ class EpollNTRIPCaster:
         prev = getattr(self, '_dump_prev', None)
         self._dump_prev = (now, {k: v for k, v in self._write_path_stats().items()})
         stats = self._write_path_stats()
+        stats.update(self._queue_age_stats())
         if prev is not None:
             dt = now - prev[0]
             stats['flush_seconds'] = round(dt, 3)

@@ -52,7 +52,7 @@ ENV PYTHONUNBUFFERED=1 \
     NTRIP_IO_MODE=epoll \
     NTRIP_LISTEN_BACKLOG=32768 \
     NTRIP_SOCKET_RCVBUF=16384 \
-    NTRIP_SOCKET_SNDBUF=16384
+    NTRIP_SOCKET_SNDBUF=8192
 
 # 安装运行时依赖
 RUN apt-get update && apt-get install -y --no-install-recommends \

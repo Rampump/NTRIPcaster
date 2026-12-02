@@ -421,14 +421,21 @@ CLIENT_SEND_QUEUE_SIZE = get_config_value('data_forwarding', 'client_send_queue_
 # 一个慢客户端最多占住其中一个线程，不再拖死广播轮次。
 SENDER_THREADS = get_config_value('data_forwarding', 'sender_threads', 8, int)
 
-# 单客户端已取出但未写完的字节上限（含内核没吃下的部分）。
-# 超过即判定客户端长期追不上，丢弃积压、跳到最新数据，防止内存被慢客户端吃光。
+# 单客户端应用层待发字节上限。
 #
-# 256KB 的来历：RTK 差分数据的有效期是秒级，积压 256KB 在 4KB/s 的流上
-# 已经是 60 秒的陈旧数据，对接收机毫无价值——留 1MB 只是让内存账更难算
-# （12,000 × 1MB 的理论上限是 12GB）。这个值必须 ≤ IO_WRITE_HIGH_WATER，
-# 否则积压会先被这里截断，慢客户端计时永远不触发（只丢数据不踢人）。
-CLIENT_PENDING_MAX_BYTES = get_config_value('data_forwarding', 'client_pending_max_bytes', 262144, int)
+# 超过上限后不静默丢最老的 RTCM，而是明确断开该客户端；接收机重连后
+# 从最新历元继续。32KB 对 1.4KB/帧约等于 22 帧，同时把理论应用内存上界
+# 从 256KB/连接降到 32KB/连接。
+CLIENT_PENDING_MAX_BYTES = get_config_value('data_forwarding', 'client_pending_max_bytes', 32768, int)
+
+# 单客户端应用队列的最老数据年龄上限（毫秒）。0 = 不按年龄限制。
+# RTCM 是实时差分流，字节数上限只能约束内存，不能防止慢链路发送几秒前
+# 的旧历元；年龄超限时明确断开，让接收机重新订阅最新流。
+_pending_age_env = _env_int('NTRIP_CLIENT_PENDING_MAX_AGE_MS')
+CLIENT_PENDING_MAX_AGE_MS = max(
+    0, int(_pending_age_env if _pending_age_env is not None
+           else get_config_value('data_forwarding',
+                                 'client_pending_max_age_ms', 500, int)))
 
 CLIENT_HEALTH_CHECK_INTERVAL = get_config_value('data_forwarding', 'client_health_check_interval', 120, int)  # 客户端健康检查间隔（秒）
 
@@ -660,14 +667,40 @@ IO_MODE_RAW = (_env_str('NTRIP_IO_MODE')
 # 不在本期范围（见设计 §2.1.2 A2）。
 IO_REACTOR_THREADS = _env_int('NTRIP_REACTOR_THREADS') or get_config_value('io', 'reactor_threads', 1, int)
 
-# 多进程分片数（S0 只到抽象层，>1 会告警并按 1 运行）。
+# 多进程分片数（**S1 已实现**：1 = 单进程；>1 = master + N 个 shard 进程）。
 # 放在这里而不是 reactor_threads，是因为它约束的是**进程**数：
-# 每 shard 一个进程、各自一个 reactor，跨 shard 靠帧总线广播（只广播给
-# `subs_mask` 命中的 shard，各 shard 本地扇出）。
+# 每 shard 一个进程、各自一个 reactor，跨 shard 靠帧总线广播。
 # 注意：不能按 mount 亲和切分客户端——热点单挂载点会锁死在单核，等于没分片。
-# S1 之前它是"安全阀"而不是开关。
+# 取 1 是永恒的安全阀：行为与改造前逐字节一致。
 IO_SHARDS = max(1, _env_int('NTRIP_SHARDS')
                 or get_config_value('io', 'shards', 1, int))
+
+# 源站钉在哪个 shard（S1 只支持 0）。
+#
+# 为什么钉住而不是"谁接谁拥有"：源站与订阅者共用 2101 端口，`SO_REUSEPORT`
+# 按四元组哈希，源站有 (N-1)/N 的概率落到别的 shard。让源站自己重试的代价
+# 是它的退避表（2/4/12/22s）——一次落错就是十几秒的挂载点空白，订阅端全 404。
+# 所以非 pin shard 读到 SOURCE 后把 fd（连同已读的握手前缀）用 SCM_RIGHTS
+# 交给 pin shard，自己立刻释放。归属仲裁（跨 shard 接管）是 S2 的事。
+IO_SOURCE_PIN = _env_int('NTRIP_SOURCE_PIN') or get_config_value('io', 'source_pin', 0, int)
+
+# 源站预留名额（每 shard）。0 = 自动（min(16, max(2, 单shard上限//50))）。
+#
+# 为什么需要它：连接上限是**按 shard 平分**的，客户端把某一片占满之后，
+# 落到这一片的源站连 accept 都过不去（源站在握手前和客户端无法区分）。
+# 现场表现是"压测跑得好好的，接收机一重启挂载点就再也不上线"，然后全量
+# 订阅变 404。预留名额让客户端只能用到 `上限 - 预留`，源站永远有位置。
+IO_SOURCE_RESERVE = (_env_int('NTRIP_SOURCE_RESERVE')
+                     or get_config_value('io', 'source_reserve', 0, int))
+
+# 跨进程总线读缓冲（字节）。4MB ≈ 2,800 个 1.4KB 帧，够吸收一次 GC 抖动。
+# 调小会在帧率突增时丢帧（`bus_drop`），而丢一帧 = 丢一个历元。
+IO_BUS_RCVBUF = (_env_int('NTRIP_BUS_RCVBUF')
+                 or get_config_value('io', 'bus_rcvbuf', 4194304, int))
+# 总线单轮最多处理多少帧（防止一个很忙的总线把 reactor 卡住一轮）
+IO_BUS_BATCH = (_env_int('NTRIP_BUS_BATCH')
+                or get_config_value('io', 'bus_batch', 64, int))
+
 IO_EDGE_TRIGGERED = _bool_setting('NTRIP_EDGE_TRIGGERED', 'io', 'edge_triggered', False)
 IO_SELECT_TIMEOUT = _env_float('NTRIP_SELECT_TIMEOUT') or get_config_value('io', 'select_timeout', 1.0, float)
 IO_HANDSHAKE_TIMEOUT = _env_int('NTRIP_HANDSHAKE_TIMEOUT') or get_config_value('io', 'handshake_timeout', 10, int)
@@ -680,23 +713,23 @@ IO_READ_BUFFER_MAX = _env_int('NTRIP_READ_BUFFER_MAX') or get_config_value('io',
 #
 # 这是"794MB 撑 12,000 连接"的关键一项：Linux 默认 tcp_rmem 中间值 128KB，
 # socket 缓冲是**内核态不可回收内存**，12,000 × 144KB ≈ 1.7GB，进程 RSS 里
-# 完全看不出来，但 OOM killer 照样动手。16KB 收 + 16KB 发 ≈ 380MB 可达。
-# 订阅者只发一个 GET 头、之后纯下行，不要为了"大吞吐"把它调大。
+# 完全看不出来，但 OOM killer 照样动手。订阅者只发一个 GET 头、之后纯下行，
+# 接收缓冲保留 16KB 给源站突发，客户端发送缓冲用 8KB 控制内存。
 IO_SOCKET_RCVBUF = (_env_int('NTRIP_SOCKET_RCVBUF')
                     or get_config_value('io', 'socket_rcvbuf', 16384, int))
 IO_SOCKET_SNDBUF = (_env_int('NTRIP_SOCKET_SNDBUF')
-                    or get_config_value('io', 'socket_sndbuf', 16384, int))
-# 发送侧水位（与 CLIENT_PENDING_MAX_BYTES 统一到 256KB）：
-# 超 high_water 开始给慢客户端计时，宽限期后才断连；low_water 只是回落参考。
-# 两者不等时会出现"只丢数据、永不踢人"的隐性故障，改一个必须改另一个。
+                    or get_config_value('io', 'socket_sndbuf', 8192, int))
+# 发送侧水位（与 CLIENT_PENDING_MAX_BYTES 统一到 32KB）：
+# 超 high_water 的慢客户端明确断开；low_water 作为回落参考。
+# 两层阈值必须一起调整，否则会出现“只丢数据、永不踢人”。
 IO_WRITE_HIGH_WATER = (_env_int('NTRIP_WRITE_BUFFER_HIGH_WATER')
-                       or get_config_value('io', 'write_buffer_high_water', 262144, int))
+                       or get_config_value('io', 'write_buffer_high_water', 32768, int))
 IO_WRITE_LOW_WATER = (_env_int('NTRIP_WRITE_BUFFER_LOW_WATER')
-                      or get_config_value('io', 'write_buffer_low_water', 65536, int))
-# 慢客户端宽限期：积压超 high_water 后给多少秒追赶时间，超时才断连。
-# 不照搬 millipede 的 16KB 立即踢——RTK 接收机被踢会失锁重初始化。
+                      or get_config_value('io', 'write_buffer_low_water', 16384, int))
+# 慢客户端兜底宽限期：正常写路径在积压超过 high_water 时立即断开；
+# 这个秒数只覆盖由其他路径写进队列、没有经过立即检查的会话。
 IO_SLOW_CLIENT_GRACE = (_env_int('NTRIP_SLOW_CLIENT_GRACE')
-                        or get_config_value('io', 'slow_client_grace', 30, int))
+                        or get_config_value('io', 'slow_client_grace', 10, int))
 # 兜底扇出周期（秒）：事件驱动路径之外的最后一道保险，防止尾部永久滞留
 IO_FANOUT_SWEEP_INTERVAL = (_env_float('NTRIP_FANOUT_SWEEP_INTERVAL')
                             or get_config_value('io', 'fanout_sweep_interval', 0.1, float))

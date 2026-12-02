@@ -36,10 +36,12 @@
 """
 
 from typing import Any, Dict, Optional, Tuple
+import threading
 
 __all__ = [
     'ClusterState',
     'SingleProcessState',
+    'ShardedState',
     'get_cluster_state',
     'init_cluster_state',
     'reset_cluster_state',
@@ -211,12 +213,186 @@ class SingleProcessState(ClusterState):
 _instance: Optional[ClusterState] = None
 
 
-def init_cluster_state(shards: Optional[int] = None) -> ClusterState:
+class ShardedState(ClusterState):
+    """S1 多进程后端：**挂载点在线视图由总线维护**，其余仍在本进程。
+
+    为什么 S1 不做共享内存（这是刻意的，不是省事）：
+
+    * 共享表要解决的是"归属仲裁"（同一 mount 不能有两个 owner），那是 S2
+      的跨进程接管才有的问题。S1 把源站钉在 shard 0，归属天然唯一。
+    * 在线集合很小（工程上 <50 个挂载点），1 Hz 一条全量快照的代价可以忽略，
+      而且**天然自愈**：丢一帧 CTL 最多错 1 秒，不需要 CAS 修复、不需要 epoch。
+    * 增量 + 全量并存的意义：MOUNT_ON/OFF 让状态切换立刻可见（订阅不会因为
+      等快照而 404），SNAP 让任何漏掉的增量在 1 秒内被纠正（防"误踢整个
+      shard 的客户端"这类事故，见设计 §8 风险 2）。
+
+    线程模型：`apply_*` 只在 reactor 线程（收总线）执行；`on_mount_*` 由认证
+    线程在登记完成后调用（要发总线）。两边都会碰 `_mounts`，所以有一把
+    极轻的锁——频率是"源站上下线"，不是每帧。
+    """
+
+    backend = 'sharded'
+
+    def __init__(self, idx: int, shards: int, bus, source_pin: int = 0):
+        self.idx = int(idx)
+        self.shards = max(2, int(shards))
+        self.bus = bus
+        self.source_pin = int(source_pin)
+        self._mounts = set()
+        self._ip = {}
+        self._lock = threading.Lock()
+        self._snap_applied = 0
+
+    # ---------- 挂载点 ----------
+    def mount_online(self, mount: str) -> bool:
+        with self._lock:
+            if mount in self._mounts:
+                return True
+        # 本进程自己的源站（pin shard）：内存表就是权威，不等快照
+        return bool(_mod('connection').is_mount_online(mount))
+
+    def mount_available(self, mount: str) -> bool:
+        if self.mount_online(mount):
+            return True
+        return bool(_mod('connection').is_mount_available(mount))
+
+    def mount_owner(self, mount: str) -> int:
+        return self.source_pin
+
+    def on_mount_online(self, mount: str, ip: str = '') -> None:
+        with self._lock:
+            self._mounts.add(mount)
+            if ip:
+                self._ip[mount] = ip
+        if self.bus is not None:
+            self.bus.publish_mount_on(mount, ip)
+
+    def on_mount_offline(self, mount: str, reason: str = '') -> None:
+        with self._lock:
+            self._mounts.discard(mount)
+            self._ip.pop(mount, None)
+        if self.bus is not None:
+            self.bus.publish_mount_off(mount, reason)
+
+    # ---------- 总线上收到的控制帧（reactor 线程调用） ----------
+    def apply_mount_on(self, mount: str, ip: str = '') -> None:
+        with self._lock:
+            self._mounts.add(mount)
+            if ip:
+                self._ip[mount] = ip
+
+    def apply_mount_off(self, mount: str) -> None:
+        with self._lock:
+            self._mounts.discard(mount)
+            self._ip.pop(mount, None)
+
+    def apply_snap(self, mounts) -> set:
+        """全量替换。**必须替换而不是合并**：合并永远清不掉"已经下线"的挂载点，
+        那会让本 shard 的客户端在源站死掉后一直不被 idle 超时踢掉（假在线）。
+
+        返回**被移除**的挂载点集合：调用方（reactor）要靠它给这些挂载点
+        排"下线收尾"（删本地缓冲区 + 踢本 shard 的订阅者）。只靠 MOUNT_OFF
+        会漏——总线是 dgram，对端没起来/队列满的那一帧就是永久丢失，
+        而漏一次的代价是客户端挂到 600 秒 idle 才被回收。
+        """
+        with self._lock:
+            new = set(mounts)
+            removed = self._mounts - new
+            self._mounts = new
+        self._snap_applied += 1
+        return removed
+
+    def mounts_view(self):
+        with self._lock:
+            return tuple(self._mounts)
+
+    def publish_snapshot(self) -> None:
+        if self.bus is None:
+            return
+        with self._lock:
+            names = tuple(self._mounts)
+        self.bus.publish_snap(names)
+
+    # ---------- 订阅者 ----------
+    def subscriber_count(self, mount: str) -> int:
+        try:
+            fw = _mod('forwarder').get_forwarder()
+        except Exception:
+            return 0
+        clients = getattr(fw, 'clients', None)
+        if clients is None:
+            return 0
+        lock = getattr(fw, 'client_lock', None)
+        if lock is None:
+            return len(clients.get(mount) or ())
+        with lock:
+            return len(clients.get(mount) or ())
+
+    def on_subscriber_change(self, mount: str, delta: int) -> None:
+        # subs_mask（owner 只向"有订阅者的 shard"广播）是 S2 的优化：
+        # S1 全量广播 N-1 份，帧数 = f×(N-1)，与订阅者数量无关，先不做。
+        return None
+
+    # ---------- 限流 ----------
+    # S1 仍是**进程内**名额（每 shard 各判一次，实际上限 ×N）。全局计数要
+    # 一把进程间锁 + 共享哈希表，属 S3 控制面。压测用的 upload_only 匿名
+    # 占位用户名本来就不受单用户上限约束，所以 S1 的闸门不受影响。
+    def reserve(self, username: str, mount: str, ip_address: str,
+                user_agent: str = '', protocol_version: str = '1.0',
+                client_socket: Any = None, limit: Optional[int] = None,
+                ip_limit: Optional[int] = None,
+                connection_id: Optional[str] = None):
+        return _mod('connection').try_reserve_slot(
+            username, mount, ip_address,
+            user_agent=user_agent, protocol_version=protocol_version,
+            client_socket=client_socket, limit=limit, ip_limit=ip_limit,
+            connection_id=connection_id)
+
+    def release(self, username: str, connection_id: Optional[str] = None,
+                mount: Optional[str] = None):
+        return _mod('connection').remove_user_connection(
+            username, connection_id, mount)
+
+    # ---------- 容量 ----------
+    def connection_limit(self) -> int:
+        """本 shard 的连接上限 = 全局上限 / shards。
+
+        向上取整：`MAX_CONNECTIONS=20000, shards=3` 时每 shard 6,667，
+        三个加起来 20,001，多出来的 1 条比"总和少 2 条"更容易解释。
+        """
+        total = max(1, int(getattr(_mod('config'), 'MAX_CONNECTIONS', 5000)))
+        return max(1, -(-total // self.shards))
+
+    # ---------- 诊断 ----------
+    def describe(self) -> Dict[str, Any]:
+        with self._lock:
+            view = len(self._mounts)
+        info = {
+            'backend': self.backend,
+            'idx': self.idx,
+            'shards': self.shards,
+            # 与 SingleProcessState 的键保持一致：main.py 启动时按统一结构
+            # 打一行日志，缺键会直接把 master 打成 KeyError 起不来。
+            'requested_shards': self.shards,
+            'source_pin': self.source_pin,
+            'view_mounts': view,
+            'snap_applied': self._snap_applied,
+            'connection_limit': self.connection_limit(),
+            'multi_process_ready': True,
+        }
+        if self.bus is not None:
+            info['bus'] = self.bus.stats()
+        return info
+
+
+def init_cluster_state(shards: Optional[int] = None,
+                       idx: int = 0,
+                       bus=None) -> ClusterState:
     """初始化（幂等）。`main.py` 启动时调用一次；测试可反复调用。
 
-    `shards > 1` 时**不会**真的分片：S0 没有共享内存后端。这里必须显式
-    告警并把值记进 `describe()['requested_shards']`，绝不静默按 1 跑——
-    否则运维以为开了 3 个进程，实际只有一个在收连接。
+    `shards > 1` 且 **拿到了 bus** 才走多进程后端。只有 `shards > 1` 而没有
+    bus 时仍然告警并按 1 跑——半开的多进程状态（每进程一份独立视图）比
+    单进程更糟，宁可明确退化。
     """
     global _instance
     if shards is None:
@@ -227,11 +403,25 @@ def init_cluster_state(shards: Optional[int] = None) -> ClusterState:
             shards = 1
     shards = max(1, int(shards or 1))
 
+    if shards > 1 and bus is not None:
+        if _instance is None:
+            pin = 0
+            try:
+                from . import config
+                pin = int(getattr(config, 'IO_SOURCE_PIN', 0) or 0)
+                if pin < 0:
+                    pin = 0
+            except Exception:
+                pin = 0
+            _instance = ShardedState(idx=idx, shards=shards, bus=bus,
+                                     source_pin=pin)
+        return _instance
+
     if shards > 1:
         from .logger import log_warning
         log_warning(
-            f"[io] shards={shards} 已配置，但多进程分片尚未实现（S0 只到抽象层），"
-            f"本次按 shards=1 单进程运行。多进程分片尚未实现。")
+            f"[io] shards={shards} 已配置，但没有可用的跨进程总线（未 fork 或"
+            f"平台不支持 unix dgram），本次按 shards=1 单进程运行。")
 
     if _instance is None:
         _instance = SingleProcessState(requested_shards=shards)

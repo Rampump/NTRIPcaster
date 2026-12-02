@@ -349,7 +349,7 @@ demo_mode = false
 [io]
 mode = epoll         # thread | epoll | auto
 socket_rcvbuf = 16384
-socket_sndbuf = 16384
+socket_sndbuf = 8192
 ```
 
 | 取值 | 说明 |

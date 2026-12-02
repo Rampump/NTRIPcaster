@@ -38,6 +38,24 @@ def set_fanout_notifier(fn):
     global _fanout_notifier
     _fanout_notifier = fn
 
+
+# 跨进程帧总线（S1）：源站帧要送到其余 shard 才能让那边的订阅者也收到。
+# 挂在这里而不是 reactor 里，是因为**数据入口只有一个** `upload_data`：
+# 源站读路径（reactor）与外部 relay 线程都汇到这里，挂两处必然漏一处。
+# 为 None 时是单进程（行为与改造前逐字节一致）。
+_bus = None
+
+
+def set_bus(bus):
+    """挂/摘跨进程总线。`set_bus(None)` 即回到单进程语义。"""
+    global _bus
+    _bus = bus
+
+
+def get_bus():
+    return _bus
+
+
 class RingBuffer:
     """环形缓冲区
 
@@ -188,8 +206,9 @@ class SimpleDataForwarder:
         self.send_queue = queue.Queue()  # 待发送客户端通知队列（无界，客户端条目会被去重）
         self.sender_count = max(1, int(getattr(config, 'SENDER_THREADS', 8) or 8))
         self.client_queue_size = max(1, int(getattr(config, 'CLIENT_SEND_QUEUE_SIZE', 200) or 200))
-        # 单客户端积压字节上限：超过就跳到最新，防止慢客户端吃光内存
-        self.pending_max_bytes = max(64 * 1024, int(getattr(config, 'CLIENT_PENDING_MAX_BYTES', 262144) or 262144))
+        # 单客户端应用积压上限：超过就断开慢客户端，防止它长期占内存。
+        self.pending_max_bytes = max(8 * 1024, int(
+            getattr(config, 'CLIENT_PENDING_MAX_BYTES', 32768) or 32768))
         # 积压停滞多久后放弃（秒）
         self.stall_timeout = max(5, int(getattr(config, 'DATA_SEND_TIMEOUT', 5) or 5) * 4)
         # 内核发送缓冲满后的重试退避（秒）
@@ -460,10 +479,13 @@ class SimpleDataForwarder:
                 # 移除频繁的debug日志
                 # logger.log_debug("TCP Keep-Alive已启用（使用系统默认参数）", 'ntrip')
                 pass
-            
-            
-            client_socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, config.BUFFER_SIZE)
-            client_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, config.BUFFER_SIZE)
+            # 不要用旧的 BUFFER_SIZE 覆盖 reactor/ntrip 的统一 IO 配置。
+            for opt, value in (
+                    (socket.SO_SNDBUF, getattr(config, 'IO_SOCKET_SNDBUF', 0)),
+                    (socket.SO_RCVBUF, getattr(config, 'IO_SOCKET_RCVBUF', 0))):
+                value = int(value or 0)
+                if value > 0:
+                    client_socket.setsockopt(socket.SOL_SOCKET, opt, value)
             
         except Exception as e:
             logger.log_warning(f"设置TCP Keep-Alive失败: {e}", 'ntrip')
@@ -570,8 +592,18 @@ class SimpleDataForwarder:
         except Exception as e:
             logger.log_debug(f"关闭客户端连接失败: {e}", 'ntrip')
     
-    def upload_data(self, mount, data_chunk):
-        """上传数据到指定挂载点"""
+    def upload_data(self, mount, data_chunk, origin='local'):
+        """上传数据到指定挂载点。
+
+        `origin` 是 S1 分片的关键区分，**只有两个值**：
+
+        * `'local'`（默认）——本进程自己产生的数据（源站 recv、外部 relay、
+          Web 测试推送）。写本地 buffer + 本地扇出之后，**发布到总线**给其余
+          shard，并计入挂载点统计。
+        * `'bus'`——从总线收到的、别的 shard 已经产生的数据。只写本地 buffer
+          + 本地扇出；**不发布**（否则 N 个 shard 互相转发成 N² 回声），
+          **不计统计**（否则 Web 上的流量虚高 N 倍）。
+        """
         timestamp = time.time()
 
         # 不能"先判断再取"：判断与 append 之间缓冲可能被 remove_mount_buffer 删掉，
@@ -589,6 +621,11 @@ class SimpleDataForwarder:
             # 锁外再按订阅者数收紧：buffer_lock 内不能取 client_lock（锁序）
             self._refresh_buffer_limit(mount)
 
+        if origin != 'bus' and _bus is not None:
+            # 发布在扇出之前：远端 shard 与自己几乎同时开始写各自的 out_queue，
+            # 谁先谁后不影响正确性（各写各的 socket），但早发早到。
+            _bus.publish_data(mount, data_chunk)
+
         self._send_to_subscribers(mount, data_chunk)
 
         # 事件驱动模式：写入方可能不是 reactor 线程（外部 relay），
@@ -599,6 +636,8 @@ class SimpleDataForwarder:
             except Exception as e:
                 logger.log_debug(f"扇出通知失败 {mount}: {e}", 'ntrip')
 
+        if origin == 'bus':
+            return
         try:
             connection.update_mount_data_stats(mount, len(data_chunk))
         except Exception as e:
@@ -782,21 +821,27 @@ class SimpleDataForwarder:
         if outbox is None or outbox_lock is None:
             return
 
+        overflowed = False
         with outbox_lock:
-            # 队列积压说明这个客户端追不上：直接清空跳到最新。
-            # 差分数据过期就没用了，宁可丢历史也不要让延迟越滚越大、内存越吃越多。
+            # 队列积压说明这个客户端追不上。不能静默丢 RTCM：释放队列后
+            # 在锁外明确断开，接收机重连会重新订阅最新流。
             if len(outbox) + 1 > self.client_queue_size:
-                dropped = sum(len(b) for b in outbox) + len(chunks)
-                client_info['dropped_bytes'] = client_info.get('dropped_bytes', 0) + dropped
-                self.stats['dropped_bytes'] = self.stats.get('dropped_bytes', 0) + dropped
                 outbox.clear()
-            outbox.append(chunks)
+                overflowed = True
+            else:
+                outbox.append(chunks)
 
             if not client_info['queued']:
                 client_info['queued'] = True
                 need_notify = True
             else:
                 need_notify = False
+
+        if overflowed:
+            self._disconnect_slow_client(
+                client_info,
+                f"待发队列超过 {self.client_queue_size} 块，主动断开")
+            return
 
         if need_notify:
             self.send_queue.put(client_info)
@@ -868,20 +913,17 @@ class SimpleDataForwarder:
         if not client_info.get('pending_since'):
             client_info['pending_since'] = now
 
-        # 内存上限保护：积压超过上限说明客户端长期追不上。
-        # 丢掉最老的部分、保留最新的一段（差分数据只有最新的有意义），
-        # 而不是整批丢弃，避免一次突发就把客户端饿死。
+        # 积压超过上限说明客户端长期追不上：明确断开，不能静默丢弃
+        # RTCM。接收机重连后会从最新历元继续，客户端不会误以为流还完整。
         if len(pending) > self.pending_max_bytes:
-            keep = max(64 * 1024, self.pending_max_bytes // 2)
-            dropped = len(pending) - keep
-            del pending[:dropped]
-            client_info['dropped_bytes'] = client_info.get('dropped_bytes', 0) + dropped
-            self.stats['dropped_bytes'] = self.stats.get('dropped_bytes', 0) + dropped
-            logger.log_debug(f"客户端 {client_info['addr']} 积压超限，丢弃最老 {dropped} 字节", 'ntrip')
+            self._disconnect_slow_client(
+                client_info,
+                f"应用积压 {len(pending)}B 超过 {self.pending_max_bytes}B")
+            return
 
         # 停滞过久同样放弃积压，避免一个半死连接长期占着内存
         if now - client_info['pending_since'] > self.stall_timeout:
-            self._drop_pending(client_info, '发送停滞超时')
+            self._disconnect_slow_client(client_info, '发送停滞超时')
             return
 
         sock = client_info['socket']
@@ -941,18 +983,14 @@ class SimpleDataForwarder:
                         delta
                     )
 
-    def _drop_pending(self, client_info, reason):
-        """丢弃客户端积压数据，让它从最新数据继续"""
-        pending = client_info['pending']
-        dropped = len(pending)
-        if dropped:
-            client_info['dropped_bytes'] = client_info.get('dropped_bytes', 0) + dropped
-            self.stats['dropped_bytes'] = self.stats.get('dropped_bytes', 0) + dropped
-            logger.log_debug(f"客户端 {client_info['addr']} {reason}，丢弃 {dropped} 字节积压", 'ntrip')
-        pending.clear()
-        client_info['pending_messages'] = 0
-        client_info['pending_since'] = None
-        client_info['retry_at'] = 0.0
+    def _disconnect_slow_client(self, client_info, reason):
+        """明确断开慢客户端，而不是让它在队列里静默丢帧。"""
+        self.stats['slow_clients_kicked'] = \
+            self.stats.get('slow_clients_kicked', 0) + 1
+        logger.log_warning(
+            f"客户端 {client_info['addr']} {reason}，主动断开",
+            'ntrip')
+        self.remove_client(client_info)
 
     def _retry_stalled_sends(self):
         """把"还有残留数据没发完"的客户端重新交给发送线程（退避重试）"""
@@ -1186,9 +1224,9 @@ def remove_client(client_info):
     """移除客户端"""
     return forwarder.remove_client(client_info)
 
-def upload_data(mount, data_chunk):
-    """上传数据"""
-    return forwarder.upload_data(mount, data_chunk)
+def upload_data(mount, data_chunk, origin='local'):
+    """上传数据（`origin='bus'` 表示这段数据来自总线，见 upload_data 方法）"""
+    return forwarder.upload_data(mount, data_chunk, origin=origin)
 
 def create_mount_buffer(mount):
     """创建挂载点缓冲区"""

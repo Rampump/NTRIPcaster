@@ -204,10 +204,13 @@ broadcast_interval = 0.01
 client_send_queue_size = 200
 # 发送线程数：广播线程只入队，实际写 socket 由这组线程完成
 sender_threads = 8
-# 单客户端积压字节上限，超出后丢弃最老的数据。
-# 256KB ≈ 4KB/s 流下 60 秒的陈旧差分，对接收机已无用；
+# 单客户端应用层积压字节上限，超出后明确断开该客户端。
+# 32KB 对 1.4KB/帧约等于 22 帧；不静默丢弃 RTCM，重连后从最新历元继续。
 # 必须与 [io] write_buffer_high_water 一致，否则慢客户端不会被断连。
-client_pending_max_bytes = 262144
+client_pending_max_bytes = 32768
+# 应用队列最老数据年龄上限（毫秒）。0 = 不按年龄限制；500ms 用于
+# 防止慢链路把几秒前的 RTCM 旧历元继续发给客户端。
+client_pending_max_age_ms = 500
 # 发送超时（秒），超过即认为客户端失联
 data_send_timeout = 5
 client_health_check_interval = 120
@@ -246,9 +249,37 @@ shutdown_timeout = 15
 mode = thread
 # 一期固定 1（单 reactor 是本期架构前提，多 reactor 不在范围）
 reactor_threads = 1
-# 多进程分片数。目前只到抽象层：设 >1 会告警并按 1 运行（不会静默多开）。
-# 真要分片需要 fd 跨进程迁移与帧总线，当前版本未实现。
+# 多进程分片数（S1 已可用）。1 = 单进程（默认，行为与老版本完全一致）；
+# >1 = master + N 个 shard 进程，每进程一个 reactor，内核按四元组哈希分流连接。
+# 前置条件：Linux（需要 SO_REUSEPORT / unix dgram / fork）+ mode = epoll；
+# 不满足时启动会告警并回落单进程，不会半开。
+# ⚠️ 分片不提升单连接速度，它提升的是"同时能服务多少个订阅者"：
+#    单进程在 8,000 条 @1Hz 左右撞 GIL 单核墙，多进程才能继续往上。
+# Web 面板在分片下的口径（S1.6 起）：
+#   * 连接总数、在线用户数、总流量、挂载点在线状态：各 shard 每秒上报汇总；
+#   * STR 表、挂载点明细（速率/字节/订阅数）、外部挂载点：源站所在的 shard
+#     每秒上报明细，master 汇总成只读视图；
+#   * 实时 RTCM 解析：master 发现有人点开面板时下发 TAP_ON，shard 把该站的
+#     字节流单发一份给 master（没人看时零开销）。
+#   仍有差异的是"在线用户明细"：分片下没有跨进程共享的连接表，只能显示
+#   账号数，点不开每个人的 IP/连接列表。
 shards = 1
+# 源站钉在哪个 shard（S1 只支持 0）。源站落到别的 shard 时会用 SCM_RIGHTS
+# 把 fd 交给这个 shard，交换代价是一个 syscall，远低于回 503 让接收机重试
+# （它的退避是 2/4/12/22s，一次落错就是十几秒的挂载点空白）。
+source_pin = 0
+# 源站预留名额（每个 shard）。0 = 自动（min(16, max(2, 单shard上限//50))）。
+#
+# 连接上限是按 shard 平分的，而源站在握手完成前和客户端无法区分 ——
+# 客户端把这一片占满，落过来的源站连 accept 都过不去，挂载点就再也不上线
+# （现象：压测正常，接收机一重启就全量 404）。预留之后客户端只能用
+# `上限 - 预留`，源站永远有位置。单机源站数通常是"个位数"，16 足够冗余。
+source_reserve = 0
+# 跨进程帧总线读缓冲（字节）。4MB ≈ 2,800 个 1.4KB 帧，够吸收一次 GC 抖动。
+# 调小会在帧率突增时丢帧，而丢一帧 = 丢一个 RTCM 历元（bus_drop 会涨）。
+bus_rcvbuf = 4194304
+# 总线单轮最多处理多少帧，防止一条很忙的总线把 reactor 卡在一轮里。
+bus_batch = 64
 # 水平触发默认；边缘触发对读写循环要求更严格，非必要不开
 edge_triggered = false
 # selector 单次等待上限（秒），决定定时器扫描精度
@@ -263,19 +294,17 @@ client_idle_timeout = 600
 # 单连接读缓冲上限（字节），超过视为异常请求
 read_buffer_max = 163840
 # 每连接内核收发缓冲（字节），0 = 用系统默认。
-# ⚠️ 这两项决定 794MB 能否撑 12,000 连接：默认 tcp_rmem=128KB 时，
-# 12,000 × (128KB+16KB) ≈ 1.7GB 内核内存，进程 RSS 里看不见但会 OOM。
-# 订阅者只发一个 GET 头、之后纯下行，16KB 足够，不要为"大吞吐"调大。
+# ⚠️ 这两项决定 794MB 能否撑更多连接：默认 tcp_rmem=128KB 时，
+# 12,000 × (128KB+8KB) ≈ 1.6GB 内核内存，进程 RSS 里看不见但会 OOM。
+# 订阅者只发一个 GET 头、之后纯下行；接收保留 16KB，客户端发送用 8KB。
 socket_rcvbuf = 16384
-socket_sndbuf = 16384
-# 发送侧水位（字节）：超过高水位开始给慢客户端计时，宽限期后才断连。
-# 必须与 [data_forwarding] client_pending_max_bytes 一致，否则积压会先被
-# 丢包逻辑截断，"只丢数据不踢人"，慢客户端永久占着内存。
-write_buffer_high_water = 262144
-write_buffer_low_water = 65536
-# 慢客户端宽限期（秒）：积压超水位后给多久追赶时间，超时才主动断连。
-# 不要照搬 millipede 的 16KB 立即踢——RTK 接收机被踢会失锁重初始化
-slow_client_grace = 30
+socket_sndbuf = 8192
+# 发送侧水位（字节）：超过高水位明确断开慢客户端。
+# 必须与 [data_forwarding] client_pending_max_bytes 一致。
+write_buffer_high_water = 32768
+write_buffer_low_water = 16384
+# 兜底水位判断的宽限秒数；正常积压超限会在写路径立即断连。
+slow_client_grace = 10
 # 兜底扇出周期（秒）：事件驱动扇出之外的最后一道保险
 fanout_sweep_interval = 0.1
 # 发送字节记账汇总周期（秒）。1 依赖 update_user_activity 的 O(1) 索引；
@@ -294,7 +323,6 @@ shutdown_grace = 10
 # 必须 <= net.core.somaxconn，否则 listen() 被内核静默截断（日志会告警）。
 # 建连风暴（重启后 1 万客户端同时重连）只靠这个参数兜住，不占内存。
 listen_backlog = 32768
-# 多进程分片数；1 = 单进程（默认）。>1 目前只告警并按 1 运行。
 # 匿名订阅在 reactor 内联判定（不查库、不进认证池）。默认 true。
 # 压测证明这一项决定建连速率（12,000 @300/s 从 7,504 提到 12,000），
 # 关掉仅用于对照实验。full 模式/离线挂载点/外部 relay 永远走池子。

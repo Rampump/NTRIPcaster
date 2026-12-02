@@ -392,9 +392,17 @@ class WebParserRegistry:
 
     @staticmethod
     def _mount_online(mount: str) -> bool:
+        """挂载点此刻是否可用（本地源站或外部 relay）。
+
+        必须经 `cluster_state` 而不是直接问 `ConnectionManager`：分片模式下
+        master 的连接表永远是空的，直接问会得到 False，于是**刚点开的面板
+        会在下一轮巡检（2 秒内）被当成"源站已离线"停掉**，前端只看到按钮
+        闪了一下就复原。单进程下 `SingleProcessState` 就是委托同一个方法，
+        行为不变。
+        """
         try:
-            from . import connection
-            return bool(connection.get_connection_manager().is_mount_available(mount))
+            from . import cluster_state
+            return bool(cluster_state.get_cluster_state().mount_available(mount))
         except Exception:
             # 查询失败时按“在线”处理，避免误杀正在用的解析线程
             return True

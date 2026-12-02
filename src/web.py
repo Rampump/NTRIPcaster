@@ -22,6 +22,7 @@ from . import config
 from . import logger
 from .logger import log_debug, log_info, log_warning, log_error, log_web_request, log_system_event
 from . import connection
+from . import cluster_view
 from . import forwarder
 from .rtcm2_manager import parser_manager as rtcm_manager
 from .web_parser_registry import WebParserRegistry, SubscribeBusy, SubscribeRejected
@@ -287,6 +288,40 @@ class WebManager:
         return out
 
 
+    # ------------------------------------------------------------ 数据源
+    def _cm(self):
+        """取"当前进程能看到的挂载点/连接视图"。
+
+        `shards > 1` 时 master 没有数据面，它的 `ConnectionManager` 是一张
+        永远空的表 —— 直接用会让 STR 表、挂载点明细、速率全部空白，而顶部
+        "在线连接"却是真实数字。分片模式下改读各 shard 每秒上报的只读视图
+        （`cluster_view.ShardMountView` 实现了同名接口，所以下面的代码不用
+        写 `if 分片`）。
+        """
+        view = cluster_view.get_mount_view()
+        if view is not None:
+            return view
+        return connection.get_connection_manager()
+
+    def _external_rows(self):
+        """外部 relay 的融合行：单进程读本进程的 relay，分片读 pin 上报的。"""
+        view = cluster_view.get_mount_view()
+        if view is not None:
+            return view.get_external_rows()
+        if not config.EXTERNAL_CASTER_ENABLED:
+            return []
+        from . import external_caster
+        return external_caster.get_manager().get_fused_rows()
+
+    def _relay_status(self):
+        view = cluster_view.get_mount_view()
+        if view is not None:
+            return view.get_relay_status()
+        if not config.EXTERNAL_CASTER_ENABLED:
+            return {}
+        from . import external_caster
+        return external_caster.get_manager().get_relay_status()
+
     # ------------------------------------------------------------ RTCM 解析
     def _make_push_callback(self, mount_name):
         """构造某个挂载点的解析数据推送回调
@@ -342,7 +377,7 @@ class WebManager:
         if err:
             return jsonify({'error': err, 'code': 'bad_request'}), 400
 
-        cm = connection.get_connection_manager()
+        cm = self._cm()
         if not cm.is_mount_available(mount_name):
             return jsonify({'error': f'挂载点 {mount_name} 当前离线，无法解析', 'code': 'mount_offline'}), 400
 
@@ -805,7 +840,7 @@ class WebManager:
                 if not valid or len(mount_name) > 50:
                     return jsonify({'error': err or '挂载点名称过长'}), 400
 
-                connection.get_connection_manager().add_mount_connection(mount_name, '127.0.0.1', 'Web Interface')
+                self._cm().add_mount_connection(mount_name, '127.0.0.1', 'Web Interface')
                 log_system_event(f"挂载点 {mount_name} 初始化成功")
                 return jsonify({'success': True, 'message': f'Mount {mount_name} initialized'})
             except Exception as e:
@@ -1032,7 +1067,7 @@ class WebManager:
                     
                     # 获取在线用户信息（顺手清一次幽灵，页面数字才可信）
                     try:
-                        cm = connection.get_connection_manager()
+                        cm = self._cm()
                         cm.prune_stale_connections(reason_tag='api-users')
                         online_users = cm.get_online_users()
                         online_usernames = list(online_users.keys())
@@ -1121,7 +1156,7 @@ class WebManager:
             接入时间、最后活动时间、已空闲秒数、来源 IP。
             """
             try:
-                cm = connection.get_connection_manager()
+                cm = self._cm()
                 target = (request.args.get('username') or '').strip()
                 if target:
                     return jsonify({
@@ -1146,7 +1181,7 @@ class WebManager:
         def api_connections_prune():
             """手动清理幽灵连接记录（等价于巡检线程做的那一次）"""
             try:
-                pruned = connection.get_connection_manager().prune_stale_connections(
+                pruned = self._cm().prune_stale_connections(
                     reason_tag='manual')
                 return jsonify({'message': f'已清理 {pruned} 条残留连接记录', 'pruned': pruned})
             except Exception as e:
@@ -1233,7 +1268,7 @@ class WebManager:
 
                         # 改名或改口令都必须让旧会话失效。
                         # 先清一遍幽灵记录，否则没有 live client 的残留永远踢不掉。
-                        connection.get_connection_manager().prune_stale_connections(
+                        self._cm().prune_stale_connections(
                             reason_tag='user-update')
                         forwarder.force_disconnect_user(username)
 
@@ -1261,7 +1296,7 @@ class WebManager:
                 # 删除用户
                 try:
                     # 强制下线用户（先清幽灵记录，再踢真实连接）
-                    connection.get_connection_manager().prune_stale_connections(
+                    self._cm().prune_stale_connections(
                         reason_tag='user-delete')
                     forwarder.force_disconnect_user(username)
                     success, result = self.db_manager.delete_user(username)
@@ -1284,7 +1319,7 @@ class WebManager:
                     # 挂载点管理页只展示本地挂载点：外部挂载点只存 external_mounts，
                     # 从不写入本地 mounts 表，也不在此页编辑/删除。
                     mounts = self.db_manager.get_all_mounts()
-                    online_mounts = connection.get_connection_manager().get_online_mounts()
+                    online_mounts = self._cm().get_online_mounts()
 
                     # 将tuple转换为字典格式并添加运行状态和连接信息
                     mount_list = []
@@ -1295,7 +1330,7 @@ class WebManager:
                         # 获取实际的数据率
                         data_rate_str = '0 B/s'
                         if is_online:
-                            mount_info = connection.get_connection_manager().get_mount_info(mount_name)
+                            mount_info = self._cm().get_mount_info(mount_name)
                             if mount_info and 'data_rate' in mount_info:
                                 data_rate_bps = mount_info['data_rate']
                                 if data_rate_bps >= 1024:
@@ -1313,7 +1348,7 @@ class WebManager:
                             'lat': mount[5] if len(mount) > 5 and mount[5] is not None else 0,
                             'lon': mount[6] if len(mount) > 6 and mount[6] is not None else 0,
                             'active': is_online,
-                            'connections': connection.get_connection_manager().get_mount_connection_count(mount_name) if is_online else 0,
+                            'connections': self._cm().get_mount_connection_count(mount_name) if is_online else 0,
                             'data_rate': data_rate_str,
                             'source_type': 'external' if is_external else 'local'
                         }
@@ -1504,7 +1539,7 @@ class WebManager:
                         binding_changed = binding_provided and new_user_id != old_user_id
                         if renamed or binding_changed or new_password:
                             try:
-                                cm = connection.get_connection_manager()
+                                cm = self._cm()
                                 # 先断开源站（upload 端），再清理下载端与缓冲区
                                 cm.remove_mount_connection(
                                     mount_name,
@@ -1559,7 +1594,7 @@ class WebManager:
                     success, result = self.db_manager.delete_mount(mount_name)
                     if success:
                         # 清理挂载点连接数据
-                        connection.get_connection_manager().remove_mount_connection(mount_name)
+                        self._cm().remove_mount_connection(mount_name)
                         return jsonify({'message': f'挂载点 {result} 删除成功'})
                     else:
                         return jsonify({'error': result}), 400
@@ -1584,14 +1619,14 @@ class WebManager:
                 mount_info = None
                 source_type = 'local'
                 if _cs.mount_online(mount_name):
-                    mount_info = connection.get_connection_manager().get_mount_info(mount_name)
+                    mount_info = self._cm().get_mount_info(mount_name)
                 elif is_online:
                     source_type = 'external'
                     mount_info = {
                         'mount_name': mount_name,
                         'status': 'external',
                         'str_data': connection.get_mount_str_data(mount_name),
-                        'statistics': connection.get_mount_statistics(mount_name),
+                        'statistics': self._cm().get_mount_statistics(mount_name),
                     }
                 
                 return jsonify({
@@ -1644,7 +1679,7 @@ class WebManager:
             """获取实时STR表数据"""
             try:
                 # 获取所有在线挂载点的STR数据；同时按本机/外部拆分，前端分组展示
-                cm = connection.get_connection_manager()
+                cm = self._cm()
                 split = cm.get_all_str_data_split()
                 str_data = cm.get_all_str_data()
 
@@ -1671,7 +1706,7 @@ class WebManager:
         def api_online_mounts_detailed():
             """获取详细的在线挂载点信息"""
             try:
-                cm = connection.get_connection_manager()
+                cm = self._cm()
                 online_mounts = cm.get_online_mounts()
                 
                 # 为每个挂载点添加详细信息
@@ -1687,24 +1722,45 @@ class WebManager:
 
                 # 外部挂载点不进 online_mounts（避免占用判定冲突），
                 # 在这里按同结构补齐，前端无需区分。
-                if config.EXTERNAL_CASTER_ENABLED:
-                    from . import external_caster
-                    for row in external_caster.get_manager().get_fused_rows():
-                        mount_name = row['mount']
-                        if mount_name in detailed_mounts:
-                            continue
-                        detailed_mounts[mount_name] = {
-                            'basic_info': {
-                                'mount_name': mount_name,
-                                'status': 'external',
-                                'source_name': row['source_name'],
-                            },
-                            'str_data': row['str_line'],
-                            'statistics': cm.get_mount_statistics(mount_name),
-                            'connection_count': 0,
-                            'source_type': 'external'
-                        }
-                
+                for row in self._external_rows():
+                    mount_name = row.get('mount')
+                    if not mount_name or mount_name in detailed_mounts:
+                        continue
+                    detailed_mounts[mount_name] = {
+                        'basic_info': {
+                            'mount_name': mount_name,
+                            'status': 'external',
+                            'source_name': row.get('source_name'),
+                        },
+                        'str_data': row.get('str_line'),
+                        'statistics': cm.get_mount_statistics(mount_name),
+                        'connection_count': 0,
+                        'source_type': 'external'
+                    }
+
+                # 分片模式：master 进程没有数据面，cm 的在线表恒空，而挂载点
+                # 其实好端端地跑在某个 shard 里。用总线视图补上名字，
+                # 否则面板显示"0 个在线挂载点"，看着像源站掉了。
+                # 明细（STR/比特率/订阅数）仍归 shard 所有，这里只给身份。
+                try:
+                    from . import cluster_state as _cs_mod
+                    view = getattr(_cs_mod.get_cluster_state(), 'mounts_view', None)
+                    for _name in (view() if view is not None else ()):
+                        if _name not in detailed_mounts:
+                            detailed_mounts[_name] = {
+                                'basic_info': {
+                                    'mount_name': _name,
+                                    'status': 'online',
+                                    'note': '分片模式：明细由数据面 shard 持有',
+                                },
+                                'str_data': None,
+                                'statistics': {},
+                                'connection_count': 0,
+                                'source_type': 'sharded',
+                            }
+                except Exception:
+                    pass
+
                 return jsonify({
                     'success': True,
                     'online_mounts': detailed_mounts,
@@ -2077,7 +2133,7 @@ class WebManager:
 
         while self.push_running:
             try:
-                cm = connection.get_connection_manager()
+                cm = self._cm()
                 now = time.time()
 
                 # 先比签名（只读名字，不深拷贝），有变化才去取完整快照
@@ -2095,18 +2151,21 @@ class WebManager:
                         'mounts': cm.get_online_mounts(),
                         'timestamp': now
                     }
-                    if config.EXTERNAL_CASTER_ENABLED:
-                        from . import external_caster
-                        ext = external_caster.get_manager()
+                    # 外部挂载点：单进程读本进程的 relay，分片读 pin 上报的行。
+                    # 原来这里直连 `external_caster.get_manager()`，而分片模式下
+                    # relay 跑在 pin shard 里，master 的 manager 是空的 ——
+                    # 外部挂载点在 Web 上直接消失（不是"没数据"，是整行不见了）。
+                    ext_rows = self._external_rows()
+                    if ext_rows:
                         mounts_payload['external_mounts'] = {
                             row['mount']: {
                                 'mount_name': row['mount'],
                                 'status': 'external',
-                                'source_name': row['source_name'],
-                                'str_data': row['str_line'],
+                                'source_name': row.get('source_name'),
+                                'str_data': row.get('str_line'),
                                 'statistics': cm.get_mount_statistics(row['mount']),
                             }
-                            for row in ext.get_fused_rows()
+                            for row in ext_rows
                         }
                     self.socketio.emit('online_mounts_update', mounts_payload, to='data_push')
                     self.socketio.emit('online_mounts_update', mounts_payload, to='data_public')
@@ -2114,10 +2173,9 @@ class WebManager:
                     last_mounts_sig = mounts_sig
 
                 # 外部 relay 状态只在跳变时推，不每 0.5s 刷屏
-                if config.EXTERNAL_CASTER_ENABLED:
-                    from . import external_caster
-                    relays = external_caster.get_manager().get_relay_status()
-                    sig = tuple(sorted((m, v['state'], v['refs'])
+                relays = self._relay_status()
+                if relays:
+                    sig = tuple(sorted((m, v.get('state'), v.get('refs'))
                                        for m, v in relays.items()))
                     if sig != last_relay_sig:
                         self.socketio.emit('external_relay_status', {
