@@ -129,6 +129,12 @@ shard 1..N-1 listener + fan-out                        <- source frames arrive o
 * Kicking a user (password change / account deletion) is broadcast as a control frame, so the
   shard holding those sockets really closes them — otherwise a receiver could keep streaming with
   its old session after its password was changed.
+* **SOURCETABLE is cluster-wide**: clients land on a random shard while sources only live on the
+  pinned one, so the master pushes the merged STR rows to *every* shard over the bus (`STR_SNAP`,
+  sent when the content changes plus a 10 s full refresh). Each shard merges them with its own
+  local rows (local first) and answers from the result. Without this, only the 1/N process that
+  owns the source could advertise it and every other connection got a table with just CAS/NET —
+  the client "cannot find the station" yet streams fine once you type the name in.
 
 ## External Caster Relay (optional)
 
