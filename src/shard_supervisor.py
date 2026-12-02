@@ -49,7 +49,6 @@ import subprocess
 import sys
 import threading
 import time
-import zlib
 from typing import Dict, List, Optional
 
 from . import config
@@ -181,6 +180,11 @@ def shard_child_main(idx: int, shards: int, namespace: str, pin: int,
         # 重启后的 shard 变成单进程视图（每个挂载点都查不到、全部 404）。
         cluster_state.reset_cluster_state()
         cluster_state.init_cluster_state(shards=shards, idx=idx, bus=bus)
+        # 源表目录同理：父进程若已收过快照，fork 出来的 shard 会带着一份
+        # "别人的表"起跑，与它自己的在线挂载点不一致（且永远不会被覆盖到
+        # 正确内容之前就回答了几个 SOURCETABLE）。
+        from . import mount_directory
+        mount_directory.clear()
         st = cluster_state.get_cluster_state()
         d = st.describe()
         log_system_event(
@@ -425,28 +429,20 @@ class ShardSupervisor:
         self.mount_table = None
         #: master 侧在线连接表（S3 控制面，同上）
         self.user_table = None
+        #: master 侧只读挂载点视图（源表推送用，同上）
+        self.mount_view = None
         #: 已向 shard 声明的 tap 集合
         self._taps_active: set = set()
         self._taps_next = 0.0
+        #: 源表全量推送：上次内容签名 / 上次发送时刻 / 下次检查时刻
+        self._str_sig = None
+        self._str_sent_at = 0.0
+        self._str_next = 0.0
         #: 在线连接快照的请求序号与下次发送时刻
         self._users_req = 0
         self._users_next = 0.0
         #: 最近一次快照的统计（给 `/api/system/stats` 的自检字段用）
         self._users_last = {}
-        #: 全站 STR 表的广播状态：内容签名、上次内容刷新时刻、检查节流
-        self._str_epoch = 0
-        self._str_sig = None
-        self._str_check = 0.0
-        self._str_refresh = 0.0
-        self._str_rows = 0
-        #: 外部 relay 的全量 STR（pin 回传，分帧收齐才替换）。
-        #: 与 STATS 里的 `external_rows`（≤200 条展示采样）是两回事：
-        #: SOURCETABLE 必须全量，否则 200 条之后的外部挂载点客户端查不到。
-        self._ext_str: Dict[str, str] = {}
-        self._ext_str_buf: Optional[list] = None
-        self._ext_str_epoch = 0
-        self._ext_str_truncated = False
-        self._ext_pull_next = 0.0
         self.bus: Optional[ntrip_bus.Bus] = None
         self._reader_thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -587,6 +583,8 @@ class ShardSupervisor:
         from . import cluster_view
         from . import ntrip_bus as _bus
         self.mount_table = cluster_view.init_mount_table()
+        # 只读视图：源表推送要靠它把"所有 shard 的 STR 行"合起来
+        self.mount_view = cluster_view.get_mount_view()
         # 在线连接表：`[io] user_sync_interval = 0` 时不建通道，
         # Web 的用户面板退化为只显示账号数（其余一切照常）。
         self.user_table = cluster_view.get_user_table()
@@ -677,13 +675,6 @@ class ShardSupervisor:
                     raw = bytes(payload)
                     apply_snap([n.decode('utf-8', 'replace')
                                 for n in raw.split(b'\n') if n])
-                elif kind == _bus.KIND_STR_REQ:
-                    # 刚起的 shard 主动要表（exec 重启的进程一定错过广播）。
-                    # 立刻回，不等 30s 兜底刷新：这段时间里连到它上面的客户端
-                    # 只会拿到 CAS+NET，看起来就像"客户端软件拉不到 STR 表"。
-                    self._sync_str(force=True)
-                elif kind == _bus.KIND_STR_DATA:
-                    self._apply_ext_str(_shard, bytes(payload))
                 elif kind == _bus.KIND_USERS_REP and self.user_table is not None:
                     # 帧头的 shard 字段就是发送者下标（shard 发 REP 时没改 sender）
                     try:
@@ -741,115 +732,71 @@ class ShardSupervisor:
         self._users_req += 1
         bus.publish_users_req(self._users_req)
 
-    def _apply_ext_str(self, shard: int, payload: bytes) -> None:
-        """收下 pin 回传的外部 STR 分片，收齐后整体替换。"""
-        if shard != self.source_pin:
-            return
-        import json
-        try:
-            doc = json.loads(payload.decode('utf-8'))
-        except Exception:
-            return
-        rows = doc.get('rows') or []
-        parts = int(doc.get('parts') or 1)
-        part = int(doc.get('part') or 0)
-        epoch = int(doc.get('epoch') or 0)
-        truncated = bool(doc.get('truncated'))
+    #: 单帧 STR 快照的目标字节上限。与用户快照同理：`recv()` 读到超长
+    #: dgram 会**静默截断**，整帧被判长度不符丢弃，现象是"源表随机少几个
+    #: 挂载点"，比空表更难查。
+    STR_FRAME_BYTES = 40 * 1024
+    #: 内容没变也补发的周期（秒）：某一帧丢了不至于让某个 shard 永久停在旧表
+    STR_RESEND_INTERVAL = 10.0
 
-        if parts <= 1:
-            self._ext_str_buf = None
-            self._install_ext_str(epoch, rows, truncated)
-            return
-        if part == 0 or self._ext_str_buf is None or self._ext_str_epoch != epoch:
-            self._ext_str_buf = [None] * parts
-            self._ext_str_epoch = epoch
-        buf = self._ext_str_buf
-        if part < len(buf):
-            buf[part] = rows
-        if not all(chunk is not None for chunk in buf):
-            return
-        merged = [row for chunk in buf for row in chunk]
-        self._ext_str_buf = None
-        self._install_ext_str(epoch, merged, truncated)
+    def _sync_str(self) -> None:
+        """每秒调一次：把全量 STR 行推给各 shard（`SOURCETABLE` 用）。
 
-    def _install_ext_str(self, epoch: int, rows, truncated: bool) -> None:
-        table = {}
-        for row in rows:
-            try:
-                name, line = row[0], row[1]
-            except (TypeError, IndexError):
-                continue
-            if name and line:
-                table[str(name)] = str(line)
-        self._ext_str = table
-        self._ext_str_truncated = bool(truncated)
-        if truncated:
-            log_info(f"外部 STR 行数超过上报上限，SOURCETABLE 只带前 "
-                     f"{len(table)} 条（epoch={epoch}）")
-        else:
-            log_debug(f"收到外部 STR {len(table)} 行（epoch={epoch}）")
+        为什么必须推：`SOURCETABLE` 请求经 `SO_REUSEPORT` 落到**任意** shard，
+        而源站只连在 pin 上。不推的话，命中非 pin 的客户端拿到的是只有
+        CAS + NET 的空源表 —— RTKLIB/SNIP 之类会认为这个 Caster 没有挂载点。
 
-    def _sync_str(self, force: bool = False) -> None:
-        """把 master 汇总的 STR 行广播给各 shard（SOURCETABLE 用）。
-
-        为什么必须发：`build_sourcetable_content()` 只看得见**本进程**的在线
-        挂载点。分片下客户端按 SO_REUSEPORT 随机落 shard，只有持有源站的那个
-        进程知道 STR 行，其余 N-1 个只能回 CAS+NET —— 现象是客户端"拉不到
-        STR 表"，但填挂载点名又能正常收数据。
-
-        按**内容**发而不是每秒发：STR 行只在源站 RTCM 消息类型/坐标变化时才
-        改，稳态下恒定。外部挂载点上千条时整表 150KB，每秒广播一次纯属浪费；
-        这里只在签名变化时发，另有 `STR_REFRESH_SECONDS` 的兜底刷新处理漏帧。
+        发送策略：内容变了就发（新增/下线挂载点、STR 被解析器修正），
+        另外每 `STR_RESEND_INTERVAL` 秒全量补一次，防止某一帧丢失后
+        某个 shard 永久停在旧表上。
         """
         bus = self.bus
-        table = self.mount_table
-        if bus is None or table is None:
+        if bus is None:
             return
         now = time.time()
-        if not force and now < self._str_check:
+        if now < self._str_next:
             return
-        self._str_check = now + 1.0
+        # 表内容变化是稀疏事件，1 Hz 检查一次的代价只是几百个字符串的比较
+        self._str_next = now + 1.0
 
-        # 外部 relay 的全量 STR 单独拉（不走 STATS 的 200 条采样）。
-        # 启动第一轮立刻拉：否则 master 手里没有外部行，外部挂载点在整个
-        # SOURCETABLE 里缺席（客户端查不到，但 Web 上还在线，很像"表坏了"）。
-        if now >= self._ext_pull_next:
-            self._ext_pull_next = now + ntrip_bus.STR_PULL_SECONDS
-            try:
-                bus.publish_str_pull(self.source_pin)
-            except Exception as exc:
-                log_debug(f"拉起外部 STR 失败: {exc}")
-
+        view = self.mount_view
+        if view is None:
+            return
         try:
-            local_map = table.str_map()
+            lines = view.generate_mount_list()
         except Exception as exc:
-            log_debug(f"读取全站 STR 表失败: {exc}")
+            log_debug(f"生成源表行失败: {exc}")
             return
-        # 合并优先级：外部全量 → 集群视图（含本机行，本机永远覆盖外部同名）
-        rows = {}
-        for name, line in self._ext_str.items():
-            rows[name] = line
-        rows.update(local_map)
-        joined = '\n'.join('%s=%s' % (name, rows[name]) for name in sorted(rows))
-        sig = zlib.crc32(joined.encode('utf-8'))
-        if not force and sig == self._str_sig and now < self._str_refresh:
+
+        sig = hash(tuple(lines))
+        if sig == self._str_sig and (now - self._str_sent_at) < self.STR_RESEND_INTERVAL:
             return
         self._str_sig = sig
-        self._str_rows = len(rows)
-        self._str_epoch += 1
-        self._str_refresh = now + ntrip_bus.STR_REFRESH_SECONDS
-        if not rows:
-            # 空表也要广播一次：否则源站全下线后各 shard 的缓存永远留着旧行，
-            # SOURCETABLE 会一直报已经不存在的挂载点（客户端连上就 404）。
-            bus.publish_str_table(self._str_epoch, [])
-            return
-        frames = bus.publish_str_table(self._str_epoch, list(rows.items()))
-        log_debug(f"已广播全站 STR 表 {len(rows)} 行（{frames} 帧，"
-                  f"epoch={self._str_epoch}）")
+        self._str_sent_at = now
+
+        # 按字节切帧：一帧装得下的通常是本地几个站；外部 relay 上千条时
+        # 会自动拆成十几帧，shard 侧收齐才替换。
+        chunks, cur, cur_bytes = [], [], 0
+        for line in lines:
+            size = len(line.encode('utf-8')) + 8   # 逗号 + 引号 + 余量
+            if cur and cur_bytes + size > self.STR_FRAME_BYTES:
+                chunks.append(cur)
+                cur, cur_bytes = [], 0
+            cur.append(line)
+            cur_bytes += size
+        if cur or not chunks:
+            chunks.append(cur)
+
+        parts = len(chunks)
+        for part, chunk in enumerate(chunks):
+            try:
+                bus.publish_str_snap(part, parts, chunk)
+            except Exception as exc:
+                log_debug(f"推送源表失败: {exc}")
+                return
 
     def _sync_taps(self) -> None:
         """把"master 本地谁在订阅解析"同步成各 shard 的 TAP 集合。
-
         触发源是 `forwarder.subscribers` —— Web 的解析线程通过
         `register_subscriber()` 挂在 master 的 forwarder 上。用 1 Hz 轮询
         而不是在 register/unregister 里打钩子，有两个理由：
@@ -1042,10 +989,4 @@ class ShardSupervisor:
             'restarts': list(self._restarts),
             'users': dict(self._users_last),
             'user_sync_interval': self._user_sync_interval(),
-            # STR 表广播口径：`rows`=0 而集群里有挂载点，说明明细还没到；
-            # `epoch` 一直不涨说明内容真的没变（这是正常状态，不是故障）。
-            'str_epoch': self._str_epoch,
-            'str_rows': self._str_rows,
-            'external_str_rows': len(self._ext_str),
-            'external_str_truncated': self._ext_str_truncated,
         }

@@ -50,6 +50,7 @@ from . import cluster_state
 from . import config
 from . import connection
 from . import forwarder
+from . import mount_directory
 from . import ntrip_auth
 from . import ntrip_auth_pool
 from . import ntrip_bus
@@ -235,16 +236,6 @@ class EpollNTRIPCaster:
         # 只在有人点开面板时才非空：master 那边按"有没有订阅者"下发 TAP_ON。
         self._taps: set = set()
         self.tap_bytes = 0
-        # 全站 STR 行缓存（master 经总线广播）。分片下**必须**有这份：
-        # `generate_mount_list()` 只看得见本进程的在线挂载点，而客户端按
-        # SO_REUSEPORT 随机落 shard —— 没有它，N-1 个 shard 的 SOURCETABLE
-        # 只有 CAS+NET，客户端就"查不到基准站"但连上又能收到数据。
-        self._cluster_str: Dict[str, str] = {}
-        self._str_buf: Optional[list] = None
-        self._str_epoch = 0
-        self._str_updated = 0.0
-        #: 外部 STR 回传的轮次（master 用它判断"这批分帧属于同一轮"）
-        self._str_pull_epoch = 0
 
         self.server_socket: Optional[socket.socket] = None
         self.selector: Optional[selectors.BaseSelector] = None
@@ -582,13 +573,6 @@ class EpollNTRIPCaster:
             # 数据入口收敛在 forwarder.upload_data；把它拉到总线上，
             # 源站帧才会流向其它 shard。
             forwarder.set_bus(self._bus)
-            # 立刻要一份全站 STR 表：本 shard 启动前 master 已经把表广播过
-            # （exec 重启的 shard 一定错过），不主动拉就得等 30s 兜底刷新，
-            # 期间连到本 shard 的客户端只能看到 CAS+NET。
-            try:
-                self._bus.publish_str_req()
-            except Exception as exc:
-                log_debug(f"请求 STR 表失败: {exc}")
 
         ns = getattr(self._bus, 'namespace', '') if self._bus is not None else ''
         if not ns:
@@ -891,13 +875,17 @@ class EpollNTRIPCaster:
                 username = name.decode('utf-8', 'replace')
                 reason = bytes(rest).decode('utf-8', 'replace') or 'user_kicked'
                 self._do_user_kick(username, reason)
-            elif kind == ntrip_bus.KIND_STR:
-                self._apply_str_frame(bytes(payload))
-            elif kind == ntrip_bus.KIND_STR_PULL:
-                # 只有 pin 跑外部 relay，别的 shard 回了也是空表（还会把
-                # master 的缓存清掉），所以在这里就挡掉。
-                if self.idx == self._source_pin:
-                    self._reply_external_str()
+            elif kind == ntrip_bus.KIND_STR_SNAP:
+                # master 推来的全量 STR 行（分帧）。本 shard 本地表为空时
+                # （源站在 pin 上）就靠这份回答 SOURCETABLE —— 不接的话，
+                # 命中本 shard 的第三方软件只会收到 CAS + NET 两行。
+                try:
+                    doc = json.loads(bytes(payload).decode('utf-8'))
+                    mount_directory.apply_part(doc.get('part', 0),
+                                               doc.get('parts', 1),
+                                               doc.get('lines') or [])
+                except Exception as exc:
+                    log_debug(f"解析源表快照失败: {exc}")
             elif kind == ntrip_bus.KIND_SHUTDOWN:
                 log_system_event("收到总线停机信号，reactor 准备退出")
                 self.stop()
@@ -1711,8 +1699,7 @@ class EpollNTRIPCaster:
 
     def _send_sourcetable(self, sess: Session):
         try:
-            content = ntrip_registrar.build_sourcetable_content(
-                self._sourcetable_lines())
+            content = ntrip_registrar.build_sourcetable_content()
             resp = ntrip_response.sourcetable(sess.ntrip_version, content)
         except Exception as exc:
             log_error(f"生成挂载点列表失败: {exc}", exc_info=True)
@@ -2859,130 +2846,6 @@ class EpollNTRIPCaster:
         if cur:
             chunks.append(cur)
         return chunks or [[]]
-
-    # ==================== 全站 STR 表（SOURCETABLE 用） ====================
-
-    def _apply_str_frame(self, payload: bytes) -> None:
-        """收下 master 广播的 STR 分片，收齐后整体替换本地缓存。
-
-        必须"收齐才替换"：中途替换会让一分钟内拿到 SOURCETABLE 的客户端
-        看到半张表（某些挂载点凭空消失），而 SOURCETABLE 是客户端**首次**
-        连进来时读的，抖动直接影响"能不能找到基准站"。
-        """
-        try:
-            doc = json.loads(payload.decode('utf-8'))
-        except (ValueError, UnicodeDecodeError) as exc:
-            log_debug(f"STR 帧解析失败，丢弃: {exc}")
-            return
-        rows = doc.get('rows') or []
-        parts = int(doc.get('parts') or 1)
-        part = int(doc.get('part') or 0)
-        epoch = int(doc.get('epoch') or 0)
-
-        if parts <= 1:
-            self._str_buf = None
-            self._install_str_rows(epoch, rows)
-            return
-
-        if part == 0 or self._str_buf is None:
-            self._str_buf = [None] * parts
-            self._str_epoch = epoch
-        buf = self._str_buf
-        if part < len(buf):
-            buf[part] = rows
-        if not all(chunk is not None for chunk in buf):
-            return
-        merged = [row for chunk in buf for row in chunk]
-        self._str_buf = None
-        self._install_str_rows(epoch, merged)
-
-    def _install_str_rows(self, epoch: int, rows) -> None:
-        table: Dict[str, str] = {}
-        for row in rows:
-            try:
-                name, line = row[0], row[1]
-            except (TypeError, IndexError):
-                continue
-            if name and line:
-                table[str(name)] = str(line)
-        # 空表也要替换：源站全下线时缓存必须能清空，否则 SOURCETABLE 会一直
-        # 报一个早就不存在的挂载点（客户端连上来 404，排查时极易误判）。
-        self._cluster_str = table
-        self._str_updated = time.time()
-        log_debug(f"收到全站 STR 表 {len(table)} 行（epoch={epoch}）")
-
-    def _sourcetable_lines(self) -> list:
-        """本 shard 该吐给客户端的 STR 行：本地 + 全站缓存 + 在线兜底。"""
-        # 走**模块级** `connection.generate_mount_list()` 而不是
-        # `get_connection_manager().generate_mount_list()`：模块包装在调用时
-        # 解析，测试与排障里的 monkeypatch 才生效（也保证 thread 模式与
-        # epoll 模式拿到的是同一份实现）。
-        try:
-            local = list(connection.generate_mount_list())
-        except Exception as exc:
-            log_error(f"生成本地 STR 行失败: {exc}")
-            local = []
-        if self.shards <= 1:
-            return local
-        try:
-            online = self._cluster.mounts_view()
-        except Exception:
-            online = ()
-        return ntrip_registrar.merge_sourcetable_lines(
-            local, self._cluster_str, online)
-
-    def _reply_external_str(self) -> None:
-        """回全量外部 relay STR 给 master（不受 STATS 的 200 条采样上限）。
-
-        SOURCETABLE 要求全量：客户端可能查任何一个外部挂载点。STATS 里带
-        `external_rows` 是为了 Web 面板展示（截到 200 条以免每秒背 150KB），
-        拿它当 STR 源就会出现"200 条之后的外部挂载点查不到"，而且单进程
-        完全正常 —— 典型的"只在分片下、只在大上游下出现"。
-        """
-        bus = self._bus
-        if bus is None:
-            return
-        try:
-            from . import external_caster
-            fused = external_caster.get_manager().get_fused_rows()
-        except Exception as exc:
-            log_debug(f"读取外部 STR 行失败: {exc}")
-            fused = []
-
-        limit = int(getattr(ntrip_bus, 'EXT_STR_MAX', 5000) or 5000)
-        truncated = len(fused) > limit
-        rows = []
-        for row in fused[:limit]:
-            name = row.get('mount')
-            if not name:
-                continue
-            line = row.get('str_line') or ''
-            if not line or line.split(';')[0].strip() != 'STR':
-                # 上游给的不是 STR 行（或为空）：按单进程同款模板补一行，
-                # 不能丢——丢了客户端就看不到这个外部挂载点。
-                line = ';'.join([
-                    'STR', name, 'external', 'RTCM 3', '1', '0', 'GPS',
-                    '2RTK', 'CHN', str(row.get('lat') or 0),
-                    str(row.get('lon') or 0), '0', '0', 'external', 'N', 'B',
-                    'N', '9600', 'external'])
-            rows.append([name, line])
-
-        # 按字节分帧（与 master 广播同一口径）
-        chunks, size = [[]], 0
-        limit_bytes = int(getattr(ntrip_bus, 'STR_FRAME_BYTES', 44 * 1024))
-        for row in rows:
-            weight = len(row[0].encode('utf-8')) + len(row[1].encode('utf-8')) + 8
-            if chunks[-1] and size + weight > limit_bytes:
-                chunks.append([])
-                size = 0
-            chunks[-1].append(row)
-            size += weight
-        parts = len(chunks)
-        self._str_pull_epoch += 1
-        for i, chunk in enumerate(chunks):
-            bus.publish_ext_str(self._str_pull_epoch, i, parts, chunk, truncated)
-        log_debug(f"已回传外部 STR {len(rows)} 行（{parts} 帧"
-                  f"{'，已截断' if truncated else ''}）")
 
     def _reply_users(self, req: int) -> None:
         """回一份在线连接快照给 master（分帧）。"""

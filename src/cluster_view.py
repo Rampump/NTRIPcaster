@@ -236,17 +236,6 @@ class RemoteMountTable:
             external[name] = row.get('str_line') or ''
         return {'local': local, 'external': external}
 
-    def str_map(self) -> Dict[str, str]:
-        """全站 STR 行 `{mount: line}`，本地优先（发给各 shard 做 SOURCETABLE）。
-
-        与 `split()` 的区别只是**合并成一个扁平表**：shard 侧不关心一行来自
-        本机还是外部 relay，它要的是"这个名字对应这一行"。
-        """
-        parts = self.split()
-        out = {n: l for n, l in parts['external'].items() if l}
-        out.update({n: l for n, l in parts['local'].items() if l})
-        return out
-
     def statistics(self, name: str) -> Optional[dict]:
         """挂载点统计（字段与 `ConnectionManager.get_mount_statistics` 对齐）"""
         detail = self.mount(name)
