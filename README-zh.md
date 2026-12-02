@@ -9,10 +9,16 @@
 - Web 可视化管理，任意云主机都能部署
 - 使用 SQLite 存储用户与挂载点信息
 - 在网页上添加挂载点并上传 RTCM 数据，STR 表信息会自动生成并校验修正（RTCM 解析基于 `pyrtcm`）
-- 高并发（实测 2 个 RTCM 数据源 + 2000 并发下载）
+- **高并发：实测 794MB 内存的 Armbian 小主机上稳定服务 12,000 个真实客户端**（300 秒零掉线，见 [压测实录](STRESS-TUTORIAL.md)）
 - 支持 Debian / Ubuntu / CentOS / Armbian 等，任何有 Python 3.9+ 的系统都能跑
 - 支持 Docker 部署
 - Web 界面中英文双语，页头可切换（也支持 `?lang=zh|en`）
+
+## 文档
+
+- [安装教程](INSTALL-TUTORIAL.md) · [Docker 教程](DOCKER-TUTORIAL.md) · [演示模式教程](DEMO-TUTORIAL.md)
+- [配置说明书](CONFIG-TUTORIAL.md) —— 每个配置项的作用、默认值、开关建议
+- [高并发压测实录](STRESS-TUTORIAL.md) —— 12K 真实客户端压测、网口带宽墙分析
 
 ## 官网与测试服务器
 
@@ -82,9 +88,14 @@ docker run -d --name ntrip-caster -p 2101:2101 -p 5757:5757 ccr.ccs.tencentyun.c
 在不支持 `EpollSelector` 的平台（Windows / macOS）配 `epoll` 会自动回落 `thread`
 并打一条告警，而不是起不来。
 
-Linux 6.6 实测（12,000 订阅、每连接 1KB/s、794MB cgroup 上限）：零掉线，
-112MB RSS + 34MB 内核 socket 缓冲，8 线程，单核 40%。单核天花板约 8,000 条
-@1Hz，要更高只能多进程分片或把扇出下移到 C。
+**ARMv8 4 核 / 794MB 内存的 Armbian 实机实测**（`auth_mode=upload_only`、
+真实 RTCM 源）：**12,000 订阅 × 300 秒，12,000/12,000 零失败零拒绝零掉线**，
+2.82 GB / 3,000 万帧，RSS 225MB（仅占内存 28%），14 线程固定，单核 94.6%。
+低配 ARM 跑上万真实客户端是实测可达的。13,000 档为握手排队超时（已连上的 8,159 条零掉线）。
+
+继续加压的瓶颈是**百兆网口带宽**（实测上行顶在 86–92 Mbps）：16,000 档 CPU 仅 13.5%、
+内存 65%，都没满，但带宽已到物理上限 —— 程序还有余力，是网线先跑满了。
+要突破得换千兆网口（全链路）或降低每客户端速率。详见 [压测实录](STRESS-TUTORIAL.md)。
 
 切 epoll 前请先确认三件事：`ulimit -n` ≥ 目标连接数、`net.core.somaxconn` 与
 `net.ipv4.tcp_max_syn_backlog` 都 ≥ `[io] listen_backlog`（默认 32768）。

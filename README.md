@@ -9,10 +9,16 @@ Add users and mount points in your browser, and watch live caster connection inf
 - Web-based administration — deploy on any cloud host
 - SQLite storage for users and mount points
 - Upload RTCM data to a mount point and the STR table entry is generated and corrected automatically (RTCM parsed via `pyrtcm`)
-- High concurrency (tested with 2 RTCM sources and 2000 concurrent downloaders)
+- **High concurrency: 12,000 real clients served on a 794MB Armbian box** (300s, zero drops — see [stress test notes](STRESS-TUTORIAL.md))
 - Runs on Debian / Ubuntu / CentOS / Armbian and any system with Python 3.9+
 - Docker support
 - Bilingual web UI: English / 中文 (`?lang=en|zh` also works)
+
+## Documentation
+
+- [Installation guide](INSTALL-TUTORIAL.md) · [Docker guide](DOCKER-TUTORIAL.md) · [Demo mode guide](DEMO-TUTORIAL.md)
+- [Configuration reference](CONFIG-TUTORIAL.md) — every option's purpose, default value, and on/off guidance
+- [High-concurrency stress test notes](STRESS-TUTORIAL.md) — 12K real clients and the network-bandwidth ceiling
 
 ## Official Site & Demo Server
 
@@ -82,10 +88,17 @@ The startup log always states which one is live — `io_mode=epoll, 实现=Epoll
 If epoll is configured on a platform without `EpollSelector` (Windows / macOS), the service
 falls back to `thread` and logs a warning instead of failing to start.
 
-Measured on Linux 6.6 (12,000 subscriptions, 1KB/s each, 794MB cgroup limit): zero drops,
-112MB RSS + 34MB kernel socket buffer, 8 threads, 40% of one core. The single-core ceiling
-is around 8,000 connections at 1Hz; going higher needs multi-process sharding or moving the
-fan-out down into C.
+**Measured on a real ARMv8 / 4-core / 794MB Armbian box** (`auth_mode=upload_only`,
+real RTCM source): **12,000 subscriptions × 300s, 12,000/12,000 — zero failures, zero
+rejections, zero drops**; 2.82 GB / 30 million frames, RSS 225 MB (just 28% of RAM),
+14 fixed threads, 94.6% of one core. Serving over ten thousand real clients on a
+low-spec ARM machine is proven achievable. At 13,000, handshakes queue up (8,159 already
+connected stayed drop-free).
+
+The next ceiling is the **100 Mbps NIC** (measured uplink capped at 86–92 Mbps): at 16,000
+clients CPU was only 13.5% and RAM 65% — neither was saturated, but bandwidth hit the
+physical limit. The software had headroom; the wire did not. Break through it with a
+gigabit NIC end-to-end or a lower per-client rate. See the [stress test notes](STRESS-TUTORIAL.md).
 
 Before switching to epoll, check three things: `ulimit -n` ≥ target connection count, and both
 `net.core.somaxconn` and `net.ipv4.tcp_max_syn_backlog` ≥ `[io] listen_backlog` (default
