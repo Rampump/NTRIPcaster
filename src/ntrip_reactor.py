@@ -2079,7 +2079,7 @@ class EpollNTRIPCaster:
         的旧历元。
         """
         limit = int(getattr(config, 'CLIENT_PENDING_MAX_BYTES', 32768) or 32768)
-        age_limit = float(getattr(config, 'CLIENT_PENDING_MAX_AGE_MS', 500) or 0)
+        age_limit = float(getattr(config, 'CLIENT_PENDING_MAX_AGE_MS', 0) or 0)
         age_ms = self._queue_age_ms(sess)
         if sess.wbuf_bytes <= limit and (age_limit <= 0 or age_ms <= age_limit):
             self._record_queue_age(age_ms)
@@ -3128,8 +3128,14 @@ class EpollNTRIPCaster:
         bytes_out = 0
         source_in = 0
         active = 0
-        # 活着但还没断开的会话也要算进来
-        for sess in self._sessions.values():
+        # 活着但还没断开的会话也要算进来。
+        # 必须先取快照再遍历：这个方法从 Web 线程调用，而 `_sessions` 由
+        # reactor 线程增删（accept 时插入、`_release_session` 时删除）。
+        # 直接遍历 `.values()` 会在连接 churn 时抛
+        # "dictionary changed size during iteration"，把统计接口打成 500。
+        # 快照只拷贝引用（Session 对象本身可变，但统计只读它的计数器），
+        # 代价 O(n) 指针拷贝，与 12k 连接量级相比可忽略，且不引入锁。
+        for sess in list(self._sessions.values()):
             if sess.closing:
                 continue
             active += 1

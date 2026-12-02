@@ -229,6 +229,43 @@ def test_queue_age():
         config.CLIENT_PENDING_MAX_AGE_MS = old_age
 
 
+def test_queue_age_default_not_kicking():
+    """默认配置下，健康客户端不能因为"队列年龄"被踢。
+
+    背景（12k 压测实测）：队列年龄量的是**源站帧产生时刻 → 现在**，
+    不是客户端消费速度。源站 1Hz 推帧时数据进队列就已经 1 秒旧；
+    旧默认 500ms 低于源站帧间隔，于是健康客户端被集体误踢
+    （字节积压最大才 3.4KB，远未超 32KB 上限，却踢了 9555 条）。
+
+    慢客户端判定必须由字节预算承担（见 CLIENT_PENDING_MAX_BYTES）。
+    """
+    print('\n[W3.4-age-default] 默认不按年龄踢：字节未超限的健康客户端不踢')
+    caster = make_caster()
+    sess = make_session(caster)
+    sess.sock = FakeSock(per_send=4096, budget=0)
+    old_age = config.CLIENT_PENDING_MAX_AGE_MS
+    # 模拟真实配置：默认 0 = 不按年龄限制
+    config.CLIENT_PENDING_MAX_AGE_MS = 0
+    try:
+        # 1.2Hz 源站：帧本身就是 1 秒前产生的，字节量很小
+        caster._append_refs(
+            sess, [(time.time() - 1.0, b'z' * 1400)])
+        check('年龄超 1s 但字节未超限时不断开',
+              not sess.closing,
+              f'closing={sess.closing}, wbuf={sess.wbuf_bytes}')
+        check('未计入慢客户端统计',
+              caster.slow_clients_kicked == 0,
+              f'{caster.slow_clients_kicked}')
+    finally:
+        config.CLIENT_PENDING_MAX_AGE_MS = old_age
+
+    # 默认值本身必须是 0（或至少不小于常见源站帧间隔）
+    default_age = int(getattr(config, 'CLIENT_PENDING_MAX_AGE_MS', 0) or 0)
+    check('默认年龄预算为 0（不按年龄踢）',
+          default_age == 0,
+          f'CLIENT_PENDING_MAX_AGE_MS={default_age}')
+
+
 def test_slow_client():
     print('\n[W3.6/S1] 慢客户端：超水位 + 超宽限期 → 主动断连')
 
@@ -961,6 +998,7 @@ def main():
         test_write_buffer()
         test_backpressure()
         test_queue_age()
+        test_queue_age_default_not_kicking()
         test_slow_client()
         test_forwarder_modes()
         test_drain_mount()

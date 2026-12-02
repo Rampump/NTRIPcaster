@@ -429,13 +429,24 @@ SENDER_THREADS = get_config_value('data_forwarding', 'sender_threads', 8, int)
 CLIENT_PENDING_MAX_BYTES = get_config_value('data_forwarding', 'client_pending_max_bytes', 32768, int)
 
 # 单客户端应用队列的最老数据年龄上限（毫秒）。0 = 不按年龄限制。
-# RTCM 是实时差分流，字节数上限只能约束内存，不能防止慢链路发送几秒前
-# 的旧历元；年龄超限时明确断开，让接收机重新订阅最新流。
+#
+# ⚠️ 默认 0（不按年龄踢），原因见下——这个值一旦填错就是"高并发集体掉线"：
+#
+# 队列年龄量的是**源站帧的产生时刻**到现在的差值，不是客户端消费速度。
+# 源站每 1000ms 才产出一帧时，数据进队列就已经 1 秒旧了；此时任何小于
+# 帧间隔的阈值都会把**健康客户端**全部踢掉（12k 实测：字节积压最大才
+# 3.4KB，远未超 32KB 上限，却因为 age > 阈值被踢了 9555 条）。
+#
+# 慢客户端判定交给字节预算（CLIENT_PENDING_MAX_BYTES）——那才是可靠信号：
+# 它只看客户端自己的队列，不受源站帧率影响。
+#
+# 需要"禁止发送陈旧历元"时再显式开启，且取值必须**大于源站帧间隔**，
+# 并额外留出扇出轮次的余量（1Hz 源站建议 ≥5000）。
 _pending_age_env = _env_int('NTRIP_CLIENT_PENDING_MAX_AGE_MS')
 CLIENT_PENDING_MAX_AGE_MS = max(
     0, int(_pending_age_env if _pending_age_env is not None
            else get_config_value('data_forwarding',
-                                 'client_pending_max_age_ms', 500, int)))
+                                 'client_pending_max_age_ms', 0, int)))
 
 CLIENT_HEALTH_CHECK_INTERVAL = get_config_value('data_forwarding', 'client_health_check_interval', 120, int)  # 客户端健康检查间隔（秒）
 
