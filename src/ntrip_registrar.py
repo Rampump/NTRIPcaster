@@ -270,11 +270,10 @@ class ClientRegistrar:
     def can_decide_inline(self, path, client_ip='') -> bool:
         """这条订阅能不能在 reactor 线程里直接判完，不进认证工作池。
 
-        只有"免认证的订阅 + 挂载点此刻在线"才满足：
+        只有"免认证的匿名订阅 + 挂载点此刻在线"才满足：
 
-        * `auth_mode=upload_only` → 下载侧一律不查 users 表、不做 PBKDF2。
-          这里故意传空 `auth_header`：即使客户端带了凭据，自报名也只是
-          base64 解码 + 字符白名单（不查库），所以内联判定依然成立；
+        * `auth_mode=upload_only` → 下载侧不查 users 表、不做 PBKDF2，
+          所有连接一律记为匿名占位名；
         * 挂载点内存里在线 → 注册路径里的"库中是否存在"判定本来就会被跳过。
 
         其余情况一律留在池里：`full` 模式要撞 SQLite + 一万轮哈希；离线挂载点
