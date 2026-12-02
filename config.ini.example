@@ -9,6 +9,28 @@
 #                    NTRIP_HOST、NTRIP_PORT、WEB_PORT、SECRET_KEY
 #
 # 注意：config.ini 已被 .gitignore 忽略，不要提交到版本库。
+#
+# ============ 关键开关速查（默认开/关 + 作用，完整说明见 CONFIG-TUTORIAL.md）============
+#   [ntrip] auth_mode          = full       默认校验下载密码；upload_only = 只校验上传、下载放开
+#   [ntrip] download_enforce_user_binding = false  默认不限定"用户只能拉绑定的挂载点"
+#   [web]   enabled            = true       默认开 Web 面板；false = 纯转发省约 27MB 内存
+#   [web]   public_access      = false      默认关；开 = 未登录也能看实时数据
+#   [security] demo_mode       = false      默认关；开 = 后台只能新增不能改删（仅演示站用）
+#   [security] session_cookie_secure = false 默认关；全站 HTTPS 才开
+#   [security] trust_proxy_headers  = false  默认关；在可信反代后面才开
+#   [external_caster] enabled  = false      默认关；开 = 后端才拉取/中继上游（关时 API 直接 404）
+#   [external_caster] ui_enabled = false    默认关；开 = 面板显示外部 Caster 配置入口
+#   [external_caster] account_pool = true   默认开；账号池轮换
+#   [external_caster] gga_forward  = false  默认关；周期重发 GGA 给上游
+#   [io]    mode               = thread     源码默认 thread；install.sh 会改成 epoll
+#   [io]    shards             = 1          默认单进程；>1 = 多进程分片（需 Linux + epoll）
+#   [io]    auth_in_threadpool = true       默认开；reactor 不碰数据库
+#   [io]    auth_inline_anon   = true       默认开；匿名订阅内联判定（决定建连速率）
+#   [development] debug_mode   = false      默认关；生产必须关
+#   ---------------------------------------------------------------------------
+#   改完配置必须重启服务才生效（reload 无效）。迁移数据库时记得带上 secret_key，
+#   否则外部 Caster 的加密密码解不开。详见 CONFIG-TUTORIAL.md。
+# ================================================================================
 
 [app]
 # 应用基本信息
