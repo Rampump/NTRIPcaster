@@ -116,7 +116,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ntripcaster:2.4.0
+    image: ntripcaster:2.4.1
     container_name: ntrip-caster-demo
     restart: unless-stopped
     ports:
@@ -221,7 +221,7 @@ demo_mode = true
 
 ```bash
 curl -s http://127.0.0.1:5757/health
-# {"status":"ok","version":"2.4.0","uptime":12.3,"demo_mode":true}
+# {"status":"ok","version":"2.4.1","uptime":12.3,"demo_mode":true}
 ```
 
 如果还是 `false`：
