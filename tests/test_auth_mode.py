@@ -59,10 +59,13 @@ def test_resolve_download_auth():
               f'got {(need, user, reason)}')
         check('upload_only 返回占位用户名',
               user == config.ANONYMOUS_DOWNLOAD_USERNAME, f'got {user}')
-        # 带了错误 Authorization 也必须放行（这是"关闭验证"的本意）
-        need2, user2, _ = ntrip.resolve_download_auth('/M1', 'Basic Zm9vOmJhcg==', '10.0.0.1')
-        check('upload_only 带错误 Authorization 仍放行', need2 is False and user2 == user,
-              f'got {(need2, user2)}')
+        # 带了错误 Authorization 也必须放行（这是"关闭验证"的本意），
+        # 但用户名按客户端自报记账（不校验密码），管理页才能看到在线状态
+        need2, user2, reason2 = ntrip.resolve_download_auth(
+            '/M1', 'Basic Zm9vOmJhcg==', '10.0.0.1')
+        check('upload_only 带错误 Authorization 仍放行且记自报名',
+              need2 is False and user2 == 'foo' and reason2 == 'upload_only_declared',
+              f'got {(need2, user2, reason2)}')
 
     with_auth_mode('full', full_case)
     with_auth_mode('upload_only', anon_case)

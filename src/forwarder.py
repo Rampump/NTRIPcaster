@@ -446,15 +446,14 @@ class SimpleDataForwarder:
     def _per_user_mount_limit(user):
         """单用户单挂载点连接上限；返回 0 表示不限。
 
-        `upload_only` 下所有下载客户端共用一个占位用户名（默认 anonymous），
-        那不是"同一用户多开"，而是一群互不相关的接收机。套用
-        MAX_USERS_PER_MOUNT（默认 3000）会让第 3001 个客户端把第 1 个踢掉——
+        `upload_only` 下下载侧不校验账号，连接上的用户名只是客户端**自报**
+        的展示名（未登录的接收机，名字可能由几十台设备共用）。套用
+        MAX_USERS_PER_MOUNT（默认 3000）会让第 3001 台把第 1 台踢掉——
         实测 5,000 连接只能稳住 3,000 条，且日志里全是"正常断开"，极难定位。
         """
         if getattr(config, 'AUTH_MODE', 'full') == 'upload_only':
-            anon = getattr(config, 'ANONYMOUS_DOWNLOAD_USERNAME', 'anonymous')
-            if user == anon:
-                return 0
+            # 整个上传/下载模型里没有"登录用户"这回事，一律不限
+            return 0
         return int(getattr(config, 'MAX_USERS_PER_MOUNT', 3000) or 0)
 
     def _enable_keepalive(self, client_socket):

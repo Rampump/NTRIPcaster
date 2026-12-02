@@ -5,6 +5,7 @@ ntrip.py - NTRIP Caster主程序模块
 """
 
 import errno
+import re
 import time
 import socket
 import threading
@@ -35,6 +36,40 @@ BUFFER_SIZE = config.BUFFER_SIZE
 # 关闭时置位即可让线程尽快退出，避免 thread_pool.shutdown(wait=True) 永久阻塞。
 SHUTDOWN_EVENT = threading.Event()
 
+#: 自报用户名的字符白名单：只认 ASCII 字母数字 + 少量连接符。
+#: 不是这些字符（中文 / emoji / 空格 / 控制字符 / 分隔符等）一律回落匿名占位名。
+_DECLARED_USER_RE = re.compile(r'^[A-Za-z0-9_.@-]{1,50}$')
+
+
+def declared_username(auth_header):
+    """从 `Authorization` 头里取出**客户端自报**的用户名（不校验密码）。
+
+    `upload_only` 下下载侧本来就不验证口令，但完全不记名字的话，所有订阅都
+    落在占位用户名上：管理页永远显示"所有账号离线"，而首页明明有在线用户。
+    这里只做 base64 解码 + 字符白名单，**不做任何 PBKDF2 / 数据库查询** ——
+    它跑在每个客户端建连的热路径上，一次哈希校验就能把 12,000 连接打回
+    5,000（历史回归见 `_prune_locked_unsafe` 的注释）。
+
+    返回空串表示"客户端没带凭据/格式非法"，调用方回落到占位用户名。
+    """
+    if not auth_header or not isinstance(auth_header, str):
+        return ''
+    header = auth_header.strip()
+    if not header.lower().startswith('basic '):
+        return ''
+    decoded = ntrip_auth._decode_basic(header)
+    if not decoded:
+        return ''
+    candidate = (decoded[0] or '').strip()
+    if not candidate or len(candidate) > 50:
+        return ''
+    # 白名单：只认 ASCII 字母数字 + 少数连接符。中文、emoji、空格、控制
+    # 字符、URL 分隔符等一律回落匿名占位名，避免把奇怪字符带进日志、
+    # Web 表格和 connection_id。
+    if not _DECLARED_USER_RE.match(candidate):
+        return ''
+    return candidate
+
 
 def resolve_download_auth(mount, auth_header, client_ip=""):
     """下载侧认证模式判定（thread / epoll 两种模式共用同一份逻辑）。
@@ -44,14 +79,19 @@ def resolve_download_auth(mount, auth_header, client_ip=""):
     * full        → 必须校验用户名密码（旧行为，默认）
     * upload_only → 跳过用户密码校验，用占位用户名记账；
                     **挂载点校验、外部可用性、限流、记账、踢人全部保留**。
+                    客户端带了 `Authorization` 时，把其中**自报**的用户名
+                    作为连接归属（不校验密码），这样管理页的"在线状态"和
+                    "在线连接"能对得上；没带凭据的仍记为占位用户名。
                     源站上传不受本函数影响，永远强制校验（安全底线）。
 
-    注意：判定只看配置，不看 auth_header —— upload_only 下即使客户端带了
-    错误的 Authorization 也放行（这是"关闭下载验证"的本意），只在日志里
-    记 debug，不产生认证日志（省 CPU）。
+    注意：upload_only 下即使客户端带了**错误**的 Authorization 也放行（这是
+    "关闭下载验证"的本意），只在日志里记 debug，不产生认证日志（省 CPU）。
     """
     if getattr(config, 'AUTH_MODE', 'full') != 'upload_only':
         return True, None, 'full'
+    declared = declared_username(auth_header)
+    if declared:
+        return False, declared, 'upload_only_declared'
     return False, getattr(config, 'ANONYMOUS_DOWNLOAD_USERNAME', 'anonymous'), 'upload_only'
 
 
