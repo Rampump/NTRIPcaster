@@ -99,7 +99,7 @@ class Session:
         'is_external', 'gga_enabled', 'gga_buf',
         'mount_connection_established', 'last_activity', 'connected_at',
         'bytes_in', 'bytes_out', 'bytes_reported',
-        'closing', 'close_after_flush', 'registered_events',
+        'closing', 'close_after_flush', 'control_response', 'registered_events',
         'slow_since', 'auth_queued_at',
         # S1 源站交接：本进程已从 socket 读走的原始字节（只在"要把这个
         # 源站交给 pin shard"时填，其余时候恒为 None）。
@@ -163,6 +163,9 @@ class Session:
 
         self.closing = False
         self.close_after_flush = False
+        # 控制响应（SOURCETABLE/错误/握手）在完整写空之前都绕过
+        # RTCM 流的字节/年龄背压；EPOLLOUT 续写也必须保持这个标记。
+        self.control_response = False
         self.registered_events = selectors.EVENT_READ
         self.slow_since = None         # 积压超阈值的起始时刻（S1 秒表）
 
@@ -1843,9 +1846,13 @@ class EpollNTRIPCaster:
             return
         if data:
             self._append_ref(sess, data)
+            sess.control_response = True
         if close_after:
             sess.close_after_flush = True
-        self._flush_out(sess)
+        # 这是控制响应（SOURCETABLE/错误/握手），不是 RTCM 流。外部源表
+        # 可能达到几百 KB，不能套用流式数据的 32KB 背压预算，否则会在
+        # 写响应之前把客户端当成慢订阅者断开。
+        self._flush_out(sess, check_backpressure=False)
 
     def _append_ref(self, sess: Session, data: bytes):
         """追加一个 bytes 引用（零拷贝，S2）。"""
@@ -1916,7 +1923,7 @@ class EpollNTRIPCaster:
         # 队列年龄和字节上限都必须在写入前检查：旧历元不能继续发出去。
         # 停机排空（`check_backpressure=False`）是例外：这时"踢慢客户端"没有
         # 意义（马上全都要关），目标是末帧不滞留，而踢掉反而让队列直接消失。
-        if check_backpressure:
+        if check_backpressure and not sess.control_response:
             self._enforce_backpressure(sess)
             if sess.closing:
                 return
@@ -1996,6 +2003,7 @@ class EpollNTRIPCaster:
         sess.wbuf_bytes = 0
         sess.out_off = 0
         sess.slow_since = None
+        sess.control_response = False
         sess.out_times.clear()
         # 写通了就清零退避：下次卡住应该从最小档重新开始，
         # 不能让一次抖动留下 500ms 的持久惩罚。同时移出退避集合——
@@ -2486,6 +2494,7 @@ class EpollNTRIPCaster:
             sess.out_times.clear()
             sess.wbuf_bytes = 0
             sess.out_off = 0
+            sess.control_response = False
 
             if sess.ext_acquired and sess.ext_holder:
                 try:

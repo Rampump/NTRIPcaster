@@ -155,8 +155,14 @@ def sourcetable(ntrip_version, content_str) -> bytes:
 
     头部顺序与旧 `_send_mount_list` 完全一致：这里没有复用
     `standard_headers`，因为旧实现在这条路径上用的是另一套头。
+    ENDSOURCETABLE 必须属于 body 并计入 Content-Length；否则 HTTP
+    客户端按 Content-Length 读取时会丢掉尾部标记。
     """
-    body_len = len(content_str.encode('utf-8'))
+    body = content_str
+    if not body.endswith('\r\n'):
+        body += '\r\n'
+    body += 'ENDSOURCETABLE\r\n'
+    body_len = len(body.encode('utf-8'))
     now = _utc_now()
 
     if ntrip_version == "2.0":
@@ -169,7 +175,7 @@ def sourcetable(ntrip_version, content_str) -> bytes:
             "Content-Type: text/plain",
             "Connection: close",
             "",
-            content_str,
+            body,
         ]
         return '\r\n'.join(lines).encode('utf-8')
 
@@ -182,8 +188,7 @@ def sourcetable(ntrip_version, content_str) -> bytes:
         "Content-Type: text/plain",
         "Connection: close",
         "",
-        content_str,
-        "ENDSOURCETABLE",
+        body,
     ]
     return '\r\n'.join(lines).encode('utf-8')
 

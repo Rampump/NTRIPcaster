@@ -266,6 +266,26 @@ def test_queue_age_default_not_kicking():
           f'CLIENT_PENDING_MAX_AGE_MS={default_age}')
 
 
+def test_large_control_response():
+    print('\n[W3.1-control] 大 SOURCETABLE 不被 RTCM 背压误杀')
+    caster = make_caster()
+    sess = make_session(caster)
+    sess.sock = FakeSock(per_send=16384, budget=20000)
+    payload = b'x' * (int(config.CLIENT_PENDING_MAX_BYTES) * 3)
+    caster._queue_out(sess, payload, close_after=True)
+    check('首轮只写出一部分时仍保持控制响应语义',
+          not sess.closing and sess.sock.sent > 0,
+          f'closing={sess.closing}, sent={sess.sock.sent}')
+    sess.sock.budget = 10 ** 8
+    caster._flush_out(sess, 'write')
+    check('大控制响应完整写出', sess.sock.sent == len(payload),
+          f'{sess.sock.sent} != {len(payload)}')
+    check('没有被当成慢客户端断开', caster.slow_clients_kicked == 0,
+          f'{caster.slow_clients_kicked}')
+    check('close_after 仍正常收尾', sess.closing and sess.sock.closed,
+          f'closing={sess.closing}, closed={sess.sock.closed}')
+
+
 def test_slow_client():
     print('\n[W3.6/S1] 慢客户端：超水位 + 超宽限期 → 主动断连')
 
@@ -999,6 +1019,7 @@ def main():
         test_backpressure()
         test_queue_age()
         test_queue_age_default_not_kicking()
+        test_large_control_response()
         test_slow_client()
         test_forwarder_modes()
         test_drain_mount()

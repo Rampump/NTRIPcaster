@@ -21,6 +21,7 @@ from src import config
 from src import connection
 from src import forwarder
 from src import ntrip_reactor
+from src import ntrip_response
 from src.ntrip_reactor import EpollNTRIPCaster
 
 PASSED = 0
@@ -288,6 +289,25 @@ def run():
               repr(resp[:40]))
         check('sourcetable 含 CAS/NET/STR/ENDSOURCETABLE',
               all(x in resp for x in (b'CAS;', b'NET;', b'STR;', b'ENDSOURCETABLE')))
+        head, body = resp.split(b'\r\n\r\n', 1)
+        content_length = next(
+            int(line.split(b':', 1)[1]) for line in head.split(b'\r\n')
+            if line.lower().startswith(b'content-length:'))
+        check('sourcetable 尾部属于 Content-Length 响应体',
+              content_length == len(body) and body.endswith(b'ENDSOURCETABLE\r\n'),
+              f'Content-Length={content_length}, body={len(body)}, tail={body[-40:]!r}')
+
+        content20 = 'CAS;test\r\nNET;test\r\nSTR;M1;test\r\n'
+        resp20 = ntrip_response.sourcetable('2.0', content20)
+        head20, body20 = resp20.split(b'\r\n\r\n', 1)
+        content_length20 = next(
+            int(line.split(b':', 1)[1]) for line in head20.split(b'\r\n')
+            if line.lower().startswith(b'content-length:'))
+        check('NTRIP 2.0 SOURCETABLE 尾部属于 Content-Length 响应体',
+              content_length20 == len(body20)
+              and body20.endswith(b'ENDSOURCETABLE\r\n'),
+              f'Content-Length={content_length20}, body={len(body20)}, '
+              f'tail={body20[-40:]!r}')
 
         # ---------- 7. 下载未认证 → 401 ----------
         # 前两个用例的源站连接已关闭，这里手动把 M1 置为在线（订阅需要可用挂载点）
