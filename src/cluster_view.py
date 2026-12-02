@@ -658,9 +658,80 @@ class ShardMountView:
             return 0
 
     def get_statistics(self) -> dict:
-        return {'total_mounts': len(self.table.mounts()),
-                'source': 'sharded',
-                'users': self.users_table.stats()}
+        """与 `ConnectionManager.get_statistics()` 同形状的汇总。
+
+        必须给全字段：`main.get_system_stats()` 把这里的结果当 `conn_stats`
+        用，而首页「在线 RTK 基准站」列表读的是 `stats['mounts']`。
+        只返回 `total_mounts` 时会出现**卡片显示 1 个在线挂载点、列表却是空**
+        —— 计数来自另一个字段，所以看起来像"数字对、内容丢了"。
+        """
+        details = self.table.mounts()
+        users = self.users_table.users()
+
+        # 每个挂载点几条连接（与单进程一样逐连接计数，不是账号数）
+        per_mount: Dict[str, int] = {}
+        for conns in users.values():
+            for conn in conns:
+                name = conn.get('mount_name')
+                if name:
+                    per_mount[name] = per_mount.get(name, 0) + 1
+
+        mounts: List[dict] = []
+        for name, detail in details.items():
+            mounts.append({
+                'mount_name': name,
+                'ip_address': detail.get('ip_address') or '',
+                'uptime': detail.get('uptime') or 0,
+                'data_count': detail.get('data_count') or 0,
+                'total_bytes': detail.get('total_bytes') or 0,
+                'total_messages': detail.get('total_messages') or 0,
+                'data_rate': detail.get('data_rate') or 0,
+                'user_count': per_mount.get(name, 0),
+                'status': detail.get('status') or 'online',
+                'source_type': 'local',
+                'str_generated': bool(detail.get('final_str_generated')),
+                'shard': detail.get('shard'),
+            })
+
+        external = 0
+        for row in self.table.external_rows():
+            name = row.get('mount')
+            if not name or name in details:
+                continue
+            external += 1
+            mounts.append({
+                'mount_name': name,
+                'ip_address': 'external:%s' % (row.get('source_name') or ''),
+                'uptime': 0,
+                'data_count': row.get('data_count') or 0,
+                'total_bytes': row.get('total_bytes') or 0,
+                'total_messages': 0,
+                'data_rate': row.get('data_rate') or 0,
+                'user_count': per_mount.get(name, 0),
+                'status': 'external',
+                'source_type': 'external',
+                'source_name': row.get('source_name'),
+                'str_generated': True,
+            })
+
+        total_users = len(users)
+        total_connections = sum(len(c) for c in users.values())
+        return {
+            'total_mounts': len(details) + external,
+            'local_online_mounts': len(details),
+            'external_relay_mounts': external,
+            'external_available_mounts': 0,
+            'total_users': total_users,
+            'total_connections': total_connections,
+            'mounts': mounts,
+            'users': [{'username': u, 'mount_name': c.get('mount_name'),
+                       'ip_address': c.get('ip_address'),
+                       'connect_time': c.get('connect_time'),
+                       'bytes_sent': c.get('bytes_sent') or 0}
+                      for u, conns in users.items() for c in conns],
+            'source': 'sharded',
+            'users_table': self.users_table.stats(),
+        }
 
 
 # ---------------------------------------------------------------- 模块单例

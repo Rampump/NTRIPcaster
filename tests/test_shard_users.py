@@ -197,9 +197,13 @@ check('list_user_connections 的字段够排查用（id/短 id/挂载点/IP/空�
 sig = view.get_online_signature()
 check('get_online_signature 的用户部分是真实 (账号, 连接数)',
       sig[1] == (('amy', 1), ('bob', 2)), str(sig[1]))
-check('get_statistics 带 users 汇总',
-      view.get_statistics()['users']['connections'] == 3,
-      str(view.get_statistics()))
+check('get_statistics 的 users 与单进程同形（逐连接明细列表）',
+      view.get_statistics()['total_connections'] == 3
+      and len(view.get_statistics()['users']) == 3,
+      str(view.get_statistics()['users'])[:120])
+check('用户表诊断口径单独挂在 users_table 上',
+      view.get_statistics()['users_table']['connections'] == 3,
+      str(view.get_statistics()['users_table']))
 
 section('5. 踢账号：分片下必须是广播，不是本地 no-op')
 
@@ -333,6 +337,44 @@ else:
     finally:
         shard_bus.close()
         master_bus.close()
+
+section('9. get_statistics 与单进程同形状（首页「在线 RTK 基准站」列表）')
+
+from src import cluster_view as cv_mod
+
+cv_mod.reset_mount_table()
+stat_table = cv_mod.init_mount_table()
+stat_view = cv_mod.get_mount_view()
+stat_users = cv_mod.get_user_table()
+
+stat_table.apply_stats(0, {
+    'subs': {'RTKGL': 2}, 'detail_parts': 1, 'detail_part': 0,
+    'mount_detail': [{
+        'mount_name': 'RTKGL', 'ip_address': '192.0.2.19', 'uptime': 30.0,
+        'data_count': 45, 'total_bytes': 4096, 'total_messages': 45,
+        'data_rate': 960.0, 'status': 'online', 'shard': 0,
+        'final_str_generated': True, 'str_data': 'STR;RTKGL',
+    }],
+})
+stat_users.apply_reply(0, {'req': 1, 'part': 0, 'parts': 1,
+                           'rows': [row('s1', 'bob', 'RTKGL')]})
+
+stats = stat_view.get_statistics()
+check('total_mounts 与卡片口径一致', stats.get('total_mounts') == 1, str(stats.get('total_mounts')))
+check('mounts 是列表且带挂载点名（列表不再空白）',
+      isinstance(stats.get('mounts'), list) and stats['mounts']
+      and stats['mounts'][0].get('mount_name') == 'RTKGL',
+      str(stats.get('mounts'))[:120])
+check('每行的 user_count 来自用户快照（不是 0）',
+      stats['mounts'][0].get('user_count') == 1, str(stats['mounts'][0]))
+check('字段与 ConnectionManager 对齐',
+      {'mount_name', 'ip_address', 'uptime', 'data_count', 'total_bytes',
+       'total_messages', 'data_rate', 'user_count', 'status', 'source_type',
+       'str_generated'} <= set(stats['mounts'][0]), str(sorted(stats['mounts'][0])))
+check('users / total_connections 也从快照来',
+      stats.get('total_users') == 1 and stats.get('total_connections') == 1,
+      str((stats.get('total_users'), stats.get('total_connections'))))
+check('保留 users_table 诊断口径', 'users_table' in stats, str(stats.keys()))
 
 print()
 print('=' * 60)

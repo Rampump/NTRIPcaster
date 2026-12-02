@@ -447,8 +447,19 @@ class ServiceManager:
 
             # 实时部分
             uptime = time.time() - self.start_time if self.start_time else 0
+            sharded = self.supervisor is not None
             try:
-                conn_stats = get_connection_manager().get_statistics()
+                # 分片模式下 master 的 ConnectionManager 是**空的**（数据面在
+                # shard 里），直接问它只能拿到 0 条 mounts。首页「在线 RTK
+                # 基准站」列表读的正是 `stats['mounts']`，于是出现「在线挂载点
+                # 卡片显示 1、下面列表空白」。改问 cluster_view：它由各 shard
+                # 每秒上报的明细汇总而成，字段与 ConnectionManager 对齐。
+                view = None
+                if sharded:
+                    from src import cluster_view as _cv_view
+                    view = _cv_view.get_mount_view()
+                conn_stats = (view.get_statistics() if view is not None
+                              else get_connection_manager().get_statistics())
             except Exception as e:
                 logger.log_error(f"获取连接统计失败: {e}")
                 conn_stats = {}
@@ -461,7 +472,6 @@ class ServiceManager:
             # 只补 mounts 时首页会同时出现「活跃连接 12,000」和「在线用户 0」，
             # 前端两处读的是不同字段（app.js 顶部读 connections.active，
             # 卡片读 counts.connections），看起来像程序坏了。
-            sharded = self.supervisor is not None
 
             def _shard_fallback(single_val, shard_key):
                 if single_val:
