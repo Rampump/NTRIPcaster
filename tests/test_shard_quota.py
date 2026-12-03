@@ -170,20 +170,21 @@ def main():
         fw.create_mount_buffer('MD')
         buf = fw.mount_buffers.get('MD')
 
-        # 源站还在线（1.5s 内已经重连）→ 不许动
+        # 源站还在线（宽限期内已经重连）→ 不许动
         caster._cluster = FakeCluster(online=True)
         caster._schedule_mount_down('MD', buf)
-        caster._process_dead_buffers(time.monotonic() + 5)
-        check('1.5s 内源站已回来 → 保留缓冲区',
+        caster._process_dead_buffers(time.monotonic() + 100)
+        check('宽限期内源站已回来 → 保留缓冲区',
               fw.mount_buffers.get('MD') is buf)
-        check('1.5s 内源站已回来 → 不踢订阅者', not client.closing)
+        check('宽限期内源站已回来 → 不踢订阅者', not client.closing)
 
         # 源站真的没了 → 删缓冲区 + 踢本 shard 的订阅
         caster._cluster = FakeCluster(online=False)
         caster._schedule_mount_down('MD', buf)
         check('同一挂载点只排一次队', len(caster._dead_buffers) == 1,
               caster._dead_buffers)
-        caster._process_dead_buffers(time.monotonic() + 5)
+        # +100 秒：必须超过 MOUNT_RECONNECT_GRACE 的任何合理取值
+        caster._process_dead_buffers(time.monotonic() + 100)
         check('挂载点确实下线 → 本地缓冲区被删除',
               fw.mount_buffers.get('MD') is None)
         check('挂载点确实下线 → 本 shard 订阅被断开', client.closing)
@@ -214,7 +215,7 @@ def main():
               caster._cluster.off == 'MOUNTX', caster._cluster.off)
         check('非 pin shard 也为下线排了队',
               len(caster._dead_buffers) == 1, caster._dead_buffers)
-        caster._process_dead_buffers(time.monotonic() + 5)
+        caster._process_dead_buffers(time.monotonic() + 100)
         check('非 pin shard 的残留缓冲区被删除',
               fw.mount_buffers.get('MOUNTX') is None)
     finally:

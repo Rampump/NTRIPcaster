@@ -381,6 +381,17 @@ ANONYMOUS_DOWNLOAD_USERNAME = (
     or 'anonymous'
 )
 MOUNT_TIMEOUT = get_config_value('ntrip', 'mount_timeout', 1800, int)  # 30分钟
+# 源站断开后等待同 IP 重连的宽限期（秒）。期间挂载点保持在线，
+# RingBuffer 与全部订阅者原样保留——源站重连对订阅端只表现为"短暂断流"，
+# 不会触发订阅端重连。
+#
+# 这个值必须覆盖客户端"断开 → 重连"的间隔，否则宽限期先到期会踢光订阅者，
+# 把一次源站重连放大成 N 个订阅者重连（现场实测：600+ 订阅同时变 404）。
+#   * 硬件接收机直连：常在 1 秒内；
+#   * 软件源站（2RTKserver 等）：首次约 2 秒，失败后按 2/5/15/30/60 退避；
+#   * 客户端主动轮换（如每 30 分钟一次）：同样走这条路径。
+# 默认 10 秒可覆盖首次重连与退避第一档（5 秒）。
+MOUNT_RECONNECT_GRACE = get_config_value('ntrip', 'mount_reconnect_grace', 10.0, float)
 CLIENT_TIMEOUT = get_config_value('ntrip', 'client_timeout', 300, int)  # 5分钟
 CONNECTION_TIMEOUT = get_config_value('ntrip', 'connection_timeout', 1800, int)  # 连接超时时间 (秒)
 # 比 CONNECTION_TIMEOUT 更早生效的"无数据"判据：差分数据站点正常情况下每 1~5 秒

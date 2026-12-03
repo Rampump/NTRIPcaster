@@ -313,13 +313,21 @@ class ConnectionManager:
 
         return True, "Mount point connected successfully"
     
-    def remove_mount_connection(self, mount_name, reason="主动断开", owner=None):
+    def remove_mount_connection(self, mount_name, reason="主动断开", owner=None,
+                                keep_subscribers=False):
         """移除挂载点连接（上传端断开）
 
         `owner`：调用方持有的 socket 对象。**按对象身份校验**，与缓冲区的
-        "1.5s 延迟清理"同一个道理——同 IP 重连时旧会话的清理逻辑会晚于新
+        "宽限期延迟清理"同一个道理——同 IP 重连时旧会话的清理逻辑会晚于新
         会话执行，若只按名字删，它会把刚上线的新记录（和它的订阅）一起摘掉。
         现场表现：源站重连后管理页显示离线、订阅端全变 404。
+
+        `keep_subscribers=True`：只摘在线记录，**不动下游订阅记账**。给 epoll
+        模式的源站宽限期用——源站断开后还有一段时间等同 IP 重连，这期间
+        订阅者的 socket 仍在收数据（forwarder 侧不受影响），若此刻把记账
+        摘了，Web 面板会显示用户离线、名额被提前释放，而实际连接还活着。
+        到期的踢人由 reactor 的 `_process_dead_buffers` → `_kick_mount_clients`
+        统一负责（那条路会走 `_release_session` 正确减计数）。
         """
         with self.mount_lock:
             removed = False
@@ -367,7 +375,11 @@ class ConnectionManager:
                 # 与"挂载点详情的人头数"（来自 mount_connection_count）永久错位——
                 # 顶部显示有 1 个用户连接，挂载点详情却显示 0。
                 # 正确做法是断开下游连接，让 remove_user_connection 把两边计数同步减到 0。
-                self._drop_mount_subscribers(mount_name)
+                #
+                # keep_subscribers=True 时跳过：源站宽限期内订阅者仍持有活 socket，
+                # 记账必须跟着活连接走，由到期后的 _kick_mount_clients 统一收尾。
+                if not keep_subscribers:
+                    self._drop_mount_subscribers(mount_name)
 
                 log_info(f"挂载点 {mount_name} 已下线，连接时长: {mount_info.uptime:.1f}秒，原因: {actual_reason}")
                 log_debug(f"挂载点 {mount_name} 移除完成，剩余在线挂载点数量: {len(self.online_mounts)}")
@@ -416,6 +428,20 @@ class ConnectionManager:
                 if not self.online_users.get(username):
                     self.online_users.pop(username, None)
             self._verify_counts(where='drop_mount_subscribers')
+
+    def drop_mount_subscribers(self, mount_name):
+        """清掉某挂载点的全部下游订阅记账（公开入口）。
+
+        给 epoll 模式的**宽限期到期**路径用：源站断开时 `remove_mount_connection`
+        带 `keep_subscribers=True` 只摘在线记录、保留记账；等宽限期过了确认
+        源站没回来，reactor 先 `_kick_mount_clients` 真正关 socket，再调本方法
+        把 connection 层的 `online_users` / `mount_connection_count` 清干净。
+
+        为什么不放在 `_kick_mount_clients` 里：那条路走 `_release_session`，
+        只减 reactor 内部计数（`client_connections` / `_username_live`），
+        不碰 connection 记账——两套计数各管各的，必须都减。
+        """
+        self._drop_mount_subscribers(mount_name)
     
     def _generate_initial_str(self, mount_name: str):
         """生成初始STR表"""
@@ -1566,10 +1592,11 @@ def add_mount_connection(mount_name, ip_address, user_agent="", protocol_version
         mount_name, ip_address, user_agent, protocol_version,
         client_socket=client_socket, replace_existing=replace_existing)
 
-def remove_mount_connection(mount_name, reason="主动断开", owner=None):
+def remove_mount_connection(mount_name, reason="主动断开", owner=None,
+                            keep_subscribers=False):
     """移除挂载点连接（`owner` 用于同 IP 重连的身份校验）"""
     return get_connection_manager().remove_mount_connection(
-        mount_name, reason, owner=owner)
+        mount_name, reason, owner=owner, keep_subscribers=keep_subscribers)
 
 def add_user_connection(username, mount_name, ip_address, user_agent="", protocol_version="1.0", client_socket=None):
     """添加用户连接"""

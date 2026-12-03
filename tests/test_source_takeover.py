@@ -151,7 +151,8 @@ def test_same_ip_takeover():
     port = free_port()
     olds = {k: getattr(config, k) for k in
             ('NTRIP_PORT', 'NTRIP_HOST', 'AUTH_MODE', 'EXTERNAL_CASTER_ENABLED',
-             'IO_HANDSHAKE_TIMEOUT', 'IO_AUTH_IN_THREADPOOL', 'IO_MODE')}
+             'IO_HANDSHAKE_TIMEOUT', 'IO_AUTH_IN_THREADPOOL', 'IO_MODE',
+             'MOUNT_RECONNECT_GRACE')}
     config.NTRIP_PORT = port
     config.NTRIP_HOST = '127.0.0.1'
     config.AUTH_MODE = 'full'
@@ -161,6 +162,9 @@ def test_same_ip_takeover():
     # 必须与生产一致：`remove_mount_connection` 只在非 epoll 模式下才替我们
     # close socket。留在示例配置的 thread 上会让"没修好"也照样通过。
     config.IO_MODE = 'epoll'
+    # 本文件测的是"宽限期内接管"：把宽限期压到 0.5s，末尾的 sleep(1.8)
+    # 才仍然覆盖得到延迟清理（默认 10s 会让那段断言变成空跑）。
+    config.MOUNT_RECONNECT_GRACE = 0.5
 
     fwd = forwarder.get_forwarder()
     forwarder.start_forwarder()
@@ -300,7 +304,7 @@ def test_same_ip_takeover():
         check('序号无回退/无重复（不是两条源站交错写）',
               seqs == sorted(set(seqs)), str(seqs))
 
-        # 旧的 1.5s 延迟清理不能把新源站的记录删掉
+        # 宽限期到期的延迟清理不能把新源站的记录删掉
         time.sleep(1.8)
         check('延迟清理后新源站仍在线', connection.is_mount_online('TAKE'))
         check('延迟清理后新会话仍在', caster._source_by_mount.get('TAKE') is new_sess)

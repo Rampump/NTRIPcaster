@@ -815,8 +815,9 @@ class EpollNTRIPCaster:
                 mount_name = name.decode('utf-8', 'replace')
                 apply_off(mount_name)
                 # 本 shard 的收尾必须自己做：pin 的 `_drop_mount_subscribers`
-                # 只覆盖它自己那 1/N 订阅者。这里不直接踢，先排 1.5s ——
-                # 接收机重连常在 1s 内，立刻踢会让下游掉一次固定解。
+                # 只覆盖它自己那 1/N 订阅者。这里不直接踢，先排宽限期 ——
+                # 源站重连（含客户端主动轮换）通常在数秒内，立刻踢会让
+                # 下游掉一次固定解，还会引发全量重连。
                 try:
                     local_buf = forwarder.get_forwarder().mount_buffers.get(mount_name)
                 except Exception:
@@ -2361,7 +2362,7 @@ class EpollNTRIPCaster:
 
         log_warning(f"同 IP 重连：回收挂载点 {mount} 的旧源站会话 {sess.addr}，"
                     f"保留缓冲区与下游订阅")
-        # handover：不排 1.5s 延迟清理、不摘在线记录、不踢订阅——
+        # handover：不排宽限期延迟清理、不摘在线记录、不踢订阅——
         # 新源站接下来往同一个缓冲区写，流对下游是连续的
         self._release_session(sess, reason='replaced_by_new_source', handover=True)
         return True
@@ -2377,7 +2378,7 @@ class EpollNTRIPCaster:
         if decision is None:
             decision = None
 
-        # 源站：把在线记录摘掉（缓冲区不在这里删，交给 1.5s 延迟清理）
+        # 源站：把在线记录摘掉（缓冲区不在这里删，交给宽限期延迟清理）
         if role == 'source':
             target = (decision.mount if decision is not None and decision.mount
                       else mount)
@@ -2512,7 +2513,7 @@ class EpollNTRIPCaster:
                     log_warning(f"移除客户端失败: {exc}")
                 sess.client_info = None
 
-        # ---- 源站：立即摘在线记录，缓冲区走 1.5s 延迟清理 ----
+        # ---- 源站：立即摘在线记录，缓冲区走宽限期延迟清理 ----
         elif sess.role == 'source' and sess.mount_connection_established:
             if handover:
                 # 新源站马上接手同一条流：缓冲区、在线记录、订阅全部保留。
@@ -2525,17 +2526,22 @@ class EpollNTRIPCaster:
                     dead_buffer = forwarder.get_forwarder().mount_buffers.get(sess.mount)
                 except Exception:
                     dead_buffer = None
-                # 无论有没有缓冲区都要排队：1.5s 后由 `_process_dead_buffers`
+                # 无论有没有缓冲区都要排队：宽限期后由 `_process_dead_buffers`
                 # 统一判定"它到底回来了没有"，再决定删缓冲区 + 踢订阅者。
                 self._schedule_mount_down(sess.mount, dead_buffer)
                 try:
                     # owner=sess.sock：迟到的清理绝不能删掉新源站的记录
+                    # keep_subscribers=True：宽限期内订阅者仍持有活 socket，
+                    # 记账跟着连接走；到期不回来时由 _process_dead_buffers
+                    # → _kick_mount_clients 统一踢人并减计数。
                     connection.get_connection_manager().remove_mount_connection(
-                        sess.mount, reason, owner=sess.sock)
+                        sess.mount, reason, owner=sess.sock,
+                        keep_subscribers=True)
                 except Exception as exc:
                     log_warning(f"移除挂载点连接失败: {exc}")
+                grace = getattr(config, 'MOUNT_RECONNECT_GRACE', 10.0)
                 log_warning(f"挂载点 {sess.mount} 连接断开({reason})，"
-                            f"将在 1.5 秒后清理数据")
+                            f"将在 {grace:g} 秒后清理数据（若期间重连则保留）")
 
         self._close_socket(sess.sock)
 
@@ -2908,28 +2914,49 @@ class EpollNTRIPCaster:
             return {}
 
     def _schedule_mount_down(self, mount: str, buf_obj=None):
-        """排队一次"挂载点下线"收尾（1.5s 后执行，见 `_process_dead_buffers`）。
+        """排队一次"挂载点下线"收尾（`config.MOUNT_RECONNECT_GRACE` 后执行）。
 
-        1.5s 是给同 IP 重连留的窗口：接收机断线重连的间隔常在 1 秒内，
-        立刻踢订阅者会让下游看到一次无谓的断流（跑 RTK 的现场表现为
-        "固定解丢失"）。同一挂载点只排一次，MOUNT_OFF 与 SNAP 收缩会
-        指向同一次下线，重复排队等于白扫两遍会话表。
+        宽限期是给同 IP 重连留的窗口：期间挂载点保持在线，RingBuffer 与
+        全部订阅者原样保留，源站重连对订阅端只表现为一次短暂断流
+        （跑 RTK 的现场表现为"固定解抖一下"），不会触发订阅端重连。
+
+        取值必须覆盖客户端"断开 → 重连"的间隔，理由见
+        `config.MOUNT_RECONNECT_GRACE` 的注释。历史值是硬编码 1.5 秒，
+        对硬件接收机够用，但接 2RTKserver 这类软件源站（首次重连约 2 秒）
+        时宽限期先到期 —— 每次源站轮换都踢光订阅者，600+ 个订阅同时 404。
+
+        同一挂载点只排一次，MOUNT_OFF 与 SNAP 收缩会指向同一次下线，
+        重复排队等于白扫两遍会话表。
         """
         if not mount:
             return
         for _d, m, _b in self._dead_buffers:
             if m == mount:
                 return
-        self._dead_buffers.append((time.monotonic() + 1.5, mount, buf_obj))
+        grace = getattr(config, 'MOUNT_RECONNECT_GRACE', 10.0)
+        self._dead_buffers.append((time.monotonic() + grace, mount, buf_obj))
 
     def _do_mount_kick(self, mount: str, reason: str = 'kicked_by_admin') -> None:
-        """master 下发的强制断开：源站 + 本地订阅者 + 缓冲区一起清。"""
+        """master 下发的强制断开：源站 + 本地订阅者 + 缓冲区一起清。
+
+        与"源站自己断开"不同，这是管理端的确定性动作，不等宽限期：
+        踢人、清记账、删缓冲区都在本次调用内完成。
+        """
         src = self._source_by_mount.get(mount)
         if src is not None:
             self._source_by_mount.pop(mount, None)
             log_system_event(f"挂载点 {mount} 被管理端强制下线（{reason}）")
+            # 这里的 _release_session 会给该挂载点排一条宽限期清理，
+            # 但下面已经同步清干净了，把排队摘掉避免 10 秒后再白跑一次。
             self._release_session(src, reason=reason)
+            self._dead_buffers = [x for x in self._dead_buffers if x[1] != mount]
         self._kick_mount_clients(mount, reason=reason)
+        # reactor 只减自己的计数，connection 层记账要单独清（源站断开时
+        # 为了宽限期特意留着，强制下线不该保留）。
+        try:
+            connection.get_connection_manager().drop_mount_subscribers(mount)
+        except Exception as exc:
+            log_warning(f"清理挂载点 {mount} 订阅记账失败: {exc}")
         self._taps.discard(mount)
         try:
             forwarder.remove_mount_buffer(mount)
@@ -3001,7 +3028,7 @@ class EpollNTRIPCaster:
             # 身份校验通过就会把**新源站**的缓冲区删掉，并误踢它的订阅者。
             try:
                 if self._cluster.mount_online(mount):
-                    log_debug(f"挂载点 {mount} 在 1.5s 内已重新上线，保留缓冲区与订阅")
+                    log_debug(f"挂载点 {mount} 在宽限期内已重新上线，保留缓冲区与订阅")
                     continue
             except Exception:
                 pass
@@ -3014,6 +3041,13 @@ class EpollNTRIPCaster:
             # 缓冲区清掉之后才是踢人：顺序反了会出现"订阅断了但数据还在写"的
             # 一瞬间，客户端重连上来可能读到上一轮的残留帧。
             self._kick_mount_clients(mount)
+            # reactor 侧只关了 socket、减了自己的计数；connection 层的
+            # `online_users` / `mount_connection_count` 是另一套账，源站断开时
+            # 因为 `keep_subscribers=True` 特意留着，到这里才清。
+            try:
+                connection.get_connection_manager().drop_mount_subscribers(mount)
+            except Exception as exc:
+                log_warning(f"清理挂载点 {mount} 订阅记账失败: {exc}")
         self._dead_buffers = remaining
 
     # ==================== 跨线程命令 ====================
