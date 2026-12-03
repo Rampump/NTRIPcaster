@@ -269,11 +269,14 @@ class NTRIPHandler:
                 
                 self.handle_upload(path, headers)
             elif method.upper() == 'GET':
-               
-                if self.protocol_type in ['ntrip1_0_http', 'ntrip2_0', 'ntrip1_0', 'ntrip0_8']:
+                # 源表路径优先且与协议类型无关：浏览器访问 `http://host:2101/`
+                # 时 protocol_type 会被判成普通 `http`，旧逻辑走 handle_http_get
+                # 回了个欢迎页，浏览器里就看不到源表。与 epoll 模式保持一致。
+                if (path.strip().lower() in ntrip_registrar.SOURCETABLE_PATHS
+                        or self.protocol_type in ['ntrip1_0_http', 'ntrip2_0',
+                                                  'ntrip1_0', 'ntrip0_8']):
                     self.handle_download(path, headers)
                 else:
-                   
                     self.handle_http_get(path, headers)
 
             elif method.upper() == 'OPTIONS':
@@ -636,17 +639,14 @@ a=control:*
                 protocol_type=getattr(self, 'protocol_type', 'ntrip1_0')))
 
     def handle_http_get(self, path, headers):
-        """处理普通HTTP GET请求"""
+        """非源表路径的普通 HTTP GET：一律 404。
+
+        源表路径（`/`、`/sourcetable`）在上游已经分流进 `handle_download`，
+        所以走到这里只剩"浏览器随手点了个不存在的路径"。旧实现在 `/` 上
+        回一个欢迎页——正是它把源表挡在了外面。
+        """
         try:
-            if path == '/' or path == '':
-                content = "<!DOCTYPE html><html><head><title>NTRIP Caster</title></head><body><h1>NTRIP Caster Server</h1><p>This is an NTRIP Caster server.</p></body></html>"
-                self._send_response(
-                    "HTTP/1.1 200 OK",
-                    content_type="text/html",
-                    content=content
-                )
-            else:
-                self.send_error_response(404, "Not Found")
+            self.send_error_response(404, "Not Found")
         except Exception as e:
             logger.log_error(f"处理HTTP GET请求异常: {e}", exc_info=True)
             self.send_error_response(500, "Internal Server Error")
@@ -821,8 +821,12 @@ a=control:*
         """发送挂载点列表（字节构造见 ntrip_response.sourcetable）。"""
         try:
             content = ntrip_registrar.build_sourcetable_content()
-            _write_socket(self.client_socket,
-                ntrip_response.sourcetable(self.ntrip_version, content))
+            if ntrip_response.is_browser_request(
+                    getattr(self, 'protocol_type', ''), self.user_agent):
+                resp = ntrip_response.sourcetable_html(content)
+            else:
+                resp = ntrip_response.sourcetable(self.ntrip_version, content)
+            _write_socket(self.client_socket, resp)
             log_debug(f"发送挂载点列表到 {self.client_address}")
         except Exception as e:
             log_error(f"发送挂载点列表异常: {e}", exc_info=True)

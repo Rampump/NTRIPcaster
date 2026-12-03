@@ -1293,25 +1293,20 @@ class EpollNTRIPCaster:
             return
 
         if method == 'GET':
-            if protocol_type in ('ntrip1_0_http', 'ntrip2_0', 'ntrip1_0', 'ntrip0_8'):
-                if path.strip().lower() in ntrip_registrar.SOURCETABLE_PATHS:
-                    self._send_sourcetable(sess)
-                else:
-                    self._start_client(sess, result, trailing)
+            # 源表路径优先，且与协议类型无关：浏览器访问 `http://host:2101/`
+            # 时既没有 `Ntrip-Version` 头、UA 也不是 NTRIP，版本判定会给出
+            # `protocol_type='http'`；旧逻辑把这类请求当成"普通 HTTP GET"，
+            # 回了一个欢迎页，于是浏览器里看不到源表（rtk2go 等 caster 在
+            # 同一路径返回的都是源表）。
+            if path.strip().lower() in ntrip_registrar.SOURCETABLE_PATHS:
+                self._send_sourcetable(sess)
+            elif protocol_type in ('ntrip1_0_http', 'ntrip2_0', 'ntrip1_0', 'ntrip0_8'):
+                self._start_client(sess, result, trailing)
             else:
-                # 普通 HTTP GET：只有 / 有内容，其余 404（与旧 handle_http_get 一致）
-                if path in ('/', ''):
-                    body = ("<!DOCTYPE html><html><head><title>NTRIP Caster</title>"
-                            "</head><body><h1>NTRIP Caster Server</h1>"
-                            "<p>This is an NTRIP Caster server.</p></body></html>")
-                    resp = ntrip_response.http_response(
-                        "HTTP/1.1 200 OK", content_type="text/html", content=body,
-                        protocol_type=protocol_type,
-                        ntrip_version=sess.ntrip_version)
-                else:
-                    resp = ntrip_response.error_response(
-                        sess.ntrip_version, 404, "Not Found",
-                        protocol_type=protocol_type)
+                # 其余普通 HTTP 路径：既不是源表也不是订阅，一律 404
+                resp = ntrip_response.error_response(
+                    sess.ntrip_version, 404, "Not Found",
+                    protocol_type=protocol_type)
                 self._queue_out(sess, resp, close_after=True)
             return
 
@@ -1703,7 +1698,13 @@ class EpollNTRIPCaster:
     def _send_sourcetable(self, sess: Session):
         try:
             content = ntrip_registrar.build_sourcetable_content()
-            resp = ntrip_response.sourcetable(sess.ntrip_version, content)
+            # 浏览器访问 `/` 时版本会被判成 `2.0/http`：给 HTML 视图，
+            # 纯文本在浏览器里长行会折成一团。NTRIP 客户端照旧拿纯文本。
+            if ntrip_response.is_browser_request(sess.protocol_type,
+                                                 sess.user_agent):
+                resp = ntrip_response.sourcetable_html(content)
+            else:
+                resp = ntrip_response.sourcetable(sess.ntrip_version, content)
         except Exception as exc:
             log_error(f"生成挂载点列表失败: {exc}", exc_info=True)
             resp = ntrip_response.error_response(

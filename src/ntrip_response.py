@@ -18,6 +18,7 @@ thread 模式是"构造完直接 `sendall`"，epoll 模式是"构造完塞进写
 原因同上：G1 门禁比对的是字节，不是"我觉得更合理的样子"。
 """
 
+import html
 from datetime import datetime, timezone
 
 from . import config
@@ -191,6 +192,80 @@ def sourcetable(ntrip_version, content_str) -> bytes:
         body,
     ]
     return '\r\n'.join(lines).encode('utf-8')
+
+
+def sourcetable_html(content_str) -> bytes:
+    """浏览器访问源表时的 HTML 视图（`<pre>` 包裹，与 rtk2go 的做法一致）。
+
+    ## 为什么单独有这个函数
+
+    浏览器发的是 `GET / HTTP/1.1`，既没有 `Ntrip-Version` 头、UA 也不含
+    `NTRIP`，协议判定会落到 `protocol_type='http'`。这类请求如果直接回
+    `text/plain` 也能看，但一屏上千行没有标题、长行被折成一团；包一层
+    `<pre>` 保留原始等宽排版，可读性差得很远。
+
+    NTRIP 客户端永远走不到这里：它们的 UA 不含 `Mozilla`，调用方按 UA
+    分流到 `sourcetable()`（纯文本）。
+
+    ## 为什么不做表格化
+
+    STR 行的字段数随 NTRIP 版本变化（1.0 是 15 个、2.0 是 19 个），按位置
+    切列一旦遇到异常行就会整体错位。保留原始排版不会误读。
+
+    ## 状态行固定 HTTP/1.1
+
+    触发条件就是"浏览器"，而浏览器只认 HTTP；沿用 `sourcetable()` 的 1.0
+    分支会发出 `SOURCETABLE 200 OK`，浏览器直接判协议错误、一个字都不显示
+    ——这正是本函数要解决的原始问题。
+    """
+    body_text = content_str
+    if not body_text.endswith('\r\n'):
+        body_text += '\r\n'
+    body_text += 'ENDSOURCETABLE\r\n'
+
+    # 挂载点名允许出现 `&`、`<` 等字符，必须转义后再放进 `<pre>`
+    page = (
+        '<!DOCTYPE html>\n'
+        '<html><head><meta charset="utf-8">\n'
+        '<title>NTRIP Caster Table</title>\n'
+        '<style>'
+        "body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;"
+        'margin:24px;color:#1a1a1a;background:#fff;}'
+        'h1{font-size:18px;margin:0 0 6px;}'
+        '.note{color:#666;font-size:13px;margin:0 0 14px;}'
+        'pre{background:#f6f8fa;border:1px solid #d8dee4;border-radius:6px;'
+        'padding:12px;overflow-x:auto;font-size:12px;line-height:1.5;}'
+        '</style></head><body>\n'
+        '<h1>NTRIP Caster Table</h1>\n'
+        '<p class="note">浏览器视图。NTRIP 客户端向同一地址请求会得到纯文本源表'
+        '（<code>Content-Type: text/plain</code>）。</p>\n'
+        '<pre>' + html.escape(body_text) + '</pre>\n'
+        '</body></html>\n'
+    )
+
+    lines = [
+        "HTTP/1.1 200 OK",
+        f"Server: NTRIP 2RTK caster {config.APP_VERSION}",
+        f"Date: {_utc_now()}",
+        "Ntrip-Version: Ntrip/2.0",
+        f"Content-Length: {len(page.encode('utf-8'))}",
+        "Content-Type: text/html; charset=utf-8",
+        "Connection: close",
+        "",
+        page,
+    ]
+    return '\r\n'.join(lines).encode('utf-8')
+
+
+def is_browser_request(protocol_type, user_agent) -> bool:
+    """是否按"浏览器看源表"处理（返回 HTML 而不是纯文本）。
+
+    两个条件同时成立才算：协议被判成普通 `http`（说明既没有
+    `Ntrip-Version` 头、UA 也不含 NTRIP），且 UA 是浏览器。
+    NTRIP 客户端即便 UA 里带 `Mozilla` 也不会满足第一条。
+    """
+    return (protocol_type or '') == 'http' and \
+        'mozilla' in (user_agent or '').lower()
 
 
 def sdp_description(mount) -> str:
