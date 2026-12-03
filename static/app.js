@@ -206,8 +206,27 @@ async function handleApiResponse(response, skipAuthRedirect = false) {
 
 // Handle API response (for public pages, won't auto-redirect to login)
 // Load page content
+//
+// 这个函数是 async：users / mounts 两个分支要 await 接口。而 #page-content 是
+// 全站唯一的容器，四个页面共用。所以必须防「慢请求回来把新页面覆盖掉」：
+//   点「用户」→ loadPageContent('users') 挂在 await fetch('/api/users') 上
+//   → 点「实时数据」→ monitor 分支同步渲染，页面正确
+//   → /api/users 这时才返回 → 旧代码直接 innerHTML = 用户页
+//   → 导航高亮停在「实时数据」，内容却是用户管理页（还能翻页、能搜索，看着很真）
+// 修法：每次进入本函数领一个令牌，await 回来后先比对；不一致就整段丢弃。
+let pageLoadToken = 0;
+
+// 异步页面的占位。不占位的话 await 期间会一直显示上一页内容，
+// 用户会以为「点了没反应」。
+function pageLoadingHtml() {
+    return `<div class="loading-text"><span class="loading-spinner"></span>${escapeHtml(t('common.loading'))}</div>`;
+}
+
 async function loadPageContent(page) {
     const contentDiv = document.getElementById('page-content');
+    const token = ++pageLoadToken;
+    // 令牌变了（又导航了一次）或当前页已经不是它了 → 这次渲染作废
+    const isStale = () => token !== pageLoadToken || currentPage !== page;
     
     try {
         let response;
@@ -224,8 +243,10 @@ async function loadPageContent(page) {
             case 'users':
                 // Ensure content panel is displayed on non-dashboard pages
                 contentDiv.parentElement.style.display = 'block';
+                contentDiv.innerHTML = pageLoadingHtml();
                 response = await fetch('/api/users');
                 const users = await handleApiResponse(response);
+                if (isStale()) return;
                 // /api/users API already contains correct online status information, use directly
                 contentDiv.innerHTML = getUsersContent(users);
                 // 初始化分页渲染（首屏）
@@ -236,8 +257,10 @@ async function loadPageContent(page) {
             case 'mounts':
                 // Ensure content panel is displayed on non-dashboard pages
                 contentDiv.parentElement.style.display = 'block';
+                contentDiv.innerHTML = pageLoadingHtml();
                 response = await fetch('/api/mounts');
                 const mounts = await handleApiResponse(response);
+                if (isStale()) return;
                 // /api/mounts API already contains correct online status and connection count information, use directly
                 contentDiv.innerHTML = getMountsContent(mounts);
                 // 初始化分页渲染（首屏）
@@ -275,6 +298,8 @@ async function loadPageContent(page) {
         }
     } catch (error) {
         // console.error('Failed to load page content:', error);
+        // 页面已经切走就不要再往新页面上贴错误信息
+        if (isStale()) return;
         contentDiv.innerHTML = `<div class="error-message">${escapeHtml(t('dash.loadFailed'))}</div>`;
     }
 }
