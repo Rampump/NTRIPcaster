@@ -58,104 +58,109 @@ def basic(user, password='whatever'):
     return 'Basic ' + base64.b64encode(raw).decode('ascii')
 
 
-section('1. resolve_download_auth：full 与 upload_only 两种口径')
+def main():
+    section('1. resolve_download_auth：full 与 upload_only 两种口径')
 
-config.AUTH_MODE = 'full'
-need, user, reason = ntrip.resolve_download_auth('M1', basic('bob'), '10.0.0.1')
-check('full 模式必须校验，用户名由校验结果决定',
-      need is True and user is None and reason == 'full', f'{need} {user} {reason}')
+    config.AUTH_MODE = 'full'
+    need, user, reason = ntrip.resolve_download_auth('M1', basic('bob'), '10.0.0.1')
+    check('full 模式必须校验，用户名由校验结果决定',
+          need is True and user is None and reason == 'full', f'{need} {user} {reason}')
 
-config.AUTH_MODE = 'upload_only'
-anon = config.ANONYMOUS_DOWNLOAD_USERNAME
-for label, header in (
-        ('无 Authorization', ''),
-        ('合法 Basic', basic('bob')),
-        ('错误口令的 Basic', basic('bob', 'wrongpass')),
-        ('中文用户名', basic('张三')),
-        ('emoji 用户名', basic('😀')),
-        ('非法 base64', 'Basic @@@not-base64@@@'),
-        ('非 Basic 方案', 'Digest username="bob"'),
-        ('任意字符串', 'this-is-not-an-auth-header')):
-    need, user, reason = ntrip.resolve_download_auth('M1', header, '10.0.0.1')
-    check(f'upload_only + {label} → 放行且记匿名',
-          need is False and user == anon and reason == 'upload_only',
-          f'{need} {user} {reason}')
+    config.AUTH_MODE = 'upload_only'
+    anon = config.ANONYMOUS_DOWNLOAD_USERNAME
+    for label, header in (
+            ('无 Authorization', ''),
+            ('合法 Basic', basic('bob')),
+            ('错误口令的 Basic', basic('bob', 'wrongpass')),
+            ('中文用户名', basic('张三')),
+            ('emoji 用户名', basic('😀')),
+            ('非法 base64', 'Basic @@@not-base64@@@'),
+            ('非 Basic 方案', 'Digest username="bob"'),
+            ('任意字符串', 'this-is-not-an-auth-header')):
+        need, user, reason = ntrip.resolve_download_auth('M1', header, '10.0.0.1')
+        check(f'upload_only + {label} → 放行且记匿名',
+              need is False and user == anon and reason == 'upload_only',
+              f'{need} {user} {reason}')
 
-section('2. 热路径不做密码校验 / 不解析自报用户名')
-
-
-def _boom(*a, **kw):
-    raise AssertionError('upload_only 下载路径不允许调用 verify_user')
+    section('2. 热路径不做密码校验 / 不解析自报用户名')
 
 
-_orig_verify = ntrip_auth.verify_user
-ntrip_auth.verify_user = _boom
-try:
-    for name in ('bob', 'alice', 'x' * 10, '张三'):
-        ntrip.resolve_download_auth('M1', basic(name), '10.0.0.2')
-    ok, err = True, ''
-except AssertionError as exc:
-    ok, err = False, str(exc)
-finally:
-    ntrip_auth.verify_user = _orig_verify
-check('一条 verify_user 都没调（12k 建连性能红线）', ok, err)
-check('不暴露 declared_username 自报解析入口',
-      not hasattr(ntrip, 'declared_username'))
-
-section('3. upload_only 单用户单挂载点上限不误踢')
-
-config.AUTH_MODE = 'upload_only'
-config.MAX_USERS_PER_MOUNT = 3000
-check('匿名占位名 → 0（不限）',
-      forwarder.SimpleDataForwarder._per_user_mount_limit(anon) == 0)
-config.AUTH_MODE = 'full'
-check('full 模式仍按配置限制（保护真实账号多开）',
-      forwarder.SimpleDataForwarder._per_user_mount_limit('bob') == 3000)
-
-section('4. 源站上传永远强制校验（不受 auth_mode 影响）')
-
-config.AUTH_MODE = 'upload_only'
-seen = []
+    def _boom(*a, **kw):
+        raise AssertionError('upload_only 下载路径不允许调用 verify_user')
 
 
-def _fake_verify(db, protocol_type, mount, auth_header, **kwargs):
-    seen.append((protocol_type, mount, auth_header, kwargs.get('request_type')))
-    return ntrip_auth.AuthResult(False, 'mocked auth failure')
+    _orig_verify = ntrip_auth.verify_user
+    ntrip_auth.verify_user = _boom
+    try:
+        for name in ('bob', 'alice', 'x' * 10, '张三'):
+            ntrip.resolve_download_auth('M1', basic(name), '10.0.0.2')
+        ok, err = True, ''
+    except AssertionError as exc:
+        ok, err = False, str(exc)
+    finally:
+        ntrip_auth.verify_user = _orig_verify
+    check('一条 verify_user 都没调（12k 建连性能红线）', ok, err)
+    check('不暴露 declared_username 自报解析入口',
+          not hasattr(ntrip, 'declared_username'))
+
+    section('3. upload_only 单用户单挂载点上限不误踢')
+
+    config.AUTH_MODE = 'upload_only'
+    config.MAX_USERS_PER_MOUNT = 3000
+    check('匿名占位名 → 0（不限）',
+          forwarder.SimpleDataForwarder._per_user_mount_limit(anon) == 0)
+    config.AUTH_MODE = 'full'
+    check('full 模式仍按配置限制（保护真实账号多开）',
+          forwarder.SimpleDataForwarder._per_user_mount_limit('bob') == 3000)
+
+    section('4. 源站上传永远强制校验（不受 auth_mode 影响）')
+
+    config.AUTH_MODE = 'upload_only'
+    seen = []
 
 
-class _FakeMgr:
-    def cleanup_zombie_connections(self):
-        pass
-
-    def force_refresh_connections(self):
-        pass
-
-    def is_mount_online(self, mount):
-        return False
+    def _fake_verify(db, protocol_type, mount, auth_header, **kwargs):
+        seen.append((protocol_type, mount, auth_header, kwargs.get('request_type')))
+        return ntrip_auth.AuthResult(False, 'mocked auth failure')
 
 
-_orig_src_verify = ntrip_registrar.ntrip_auth.verify_user
-_orig_get_mgr = ntrip_registrar.connection.get_connection_manager
-ntrip_registrar.ntrip_auth.verify_user = _fake_verify
-ntrip_registrar.connection.get_connection_manager = lambda: _FakeMgr()
-try:
-    src = ntrip_registrar.SourceRegistrar(object())
-    decision = src.register('/RTKGL', '10.0.0.9', auth_header=basic('bob'))
-finally:
-    ntrip_registrar.ntrip_auth.verify_user = _orig_src_verify
-    ntrip_registrar.connection.get_connection_manager = _orig_get_mgr
+    class _FakeMgr:
+        def cleanup_zombie_connections(self):
+            pass
 
-check('upload_only 下源站仍调用 verify_user', len(seen) == 1, str(seen))
-check('源站以 request_type=upload 校验',
-      bool(seen) and seen[0][3] == 'upload', str(seen))
-check('源站认证失败 → 401 挑战，不放行',
-      decision.ok is False and decision.reason == 'auth_failed',
-      f'{decision.ok} {decision.reason}')
+        def force_refresh_connections(self):
+            pass
 
-config.AUTH_MODE = _ORIG_MODE
+        def is_mount_online(self, mount):
+            return False
 
-print()
-print('=' * 60)
-print(f'通过 {PASSED} 项，失败 {FAILED} 项')
-print('=' * 60)
-sys.exit(0 if FAILED == 0 else 1)
+
+    _orig_src_verify = ntrip_registrar.ntrip_auth.verify_user
+    _orig_get_mgr = ntrip_registrar.connection.get_connection_manager
+    ntrip_registrar.ntrip_auth.verify_user = _fake_verify
+    ntrip_registrar.connection.get_connection_manager = lambda: _FakeMgr()
+    try:
+        src = ntrip_registrar.SourceRegistrar(object())
+        decision = src.register('/RTKGL', '10.0.0.9', auth_header=basic('bob'))
+    finally:
+        ntrip_registrar.ntrip_auth.verify_user = _orig_src_verify
+        ntrip_registrar.connection.get_connection_manager = _orig_get_mgr
+
+    check('upload_only 下源站仍调用 verify_user', len(seen) == 1, str(seen))
+    check('源站以 request_type=upload 校验',
+          bool(seen) and seen[0][3] == 'upload', str(seen))
+    check('源站认证失败 → 401 挑战，不放行',
+          decision.ok is False and decision.reason == 'auth_failed',
+          f'{decision.ok} {decision.reason}')
+
+    config.AUTH_MODE = _ORIG_MODE
+
+    print()
+    print('=' * 60)
+    print(f'通过 {PASSED} 项，失败 {FAILED} 项')
+    print('=' * 60)
+    return 0 if FAILED == 0 else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

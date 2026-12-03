@@ -39,9 +39,13 @@ smoke.WEB_PORT = int(os.environ['SMOKE_WEB_PORT'])
 try:
     import requests
     import socketio
+    _MISSING_DEPS = None
 except ImportError as exc:  # pragma: no cover
-    print(f"跳过：缺少依赖（{exc}）。请先 python -m pip install requests")
-    sys.exit(0)
+    # 注意：这里**不能** sys.exit。pytest 收集阶段会 import 本模块，
+    # 模块级 SystemExit 会让整个 `pytest tests/` INTERNALERROR 而一条用例都跑不了。
+    # 改成延迟到 main() 里判断，脚本用法与 pytest 收集两不误。
+    requests = socketio = None
+    _MISSING_DEPS = exc
 
 ADMIN = ('admin', 'admin123')
 MOUNT = 'pushtest'
@@ -340,6 +344,9 @@ w_ntrip_port = smoke.NTRIP_PORT
 
 def main():
     global VERBOSE, w_ntrip_port
+    if _MISSING_DEPS is not None:  # pragma: no cover
+        print(f"跳过：缺少依赖（{_MISSING_DEPS}）。请先 python -m pip install requests")
+        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
